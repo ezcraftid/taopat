@@ -137,6 +137,9 @@ function createAppServer(options = {}) {
     const BASE_PATH = basepath.normalizeBasePath(
         options.basePath !== undefined ? options.basePath : config.BASE_PATH
     );
+    const PUBLIC_ORIGIN = basepath.normalizeOrigin(
+        options.publicOrigin !== undefined ? options.publicOrigin : config.PUBLIC_ORIGIN
+    ) || basepath.DEFAULT_PUBLIC_ORIGIN;
     const TRUST_PROXY = String(
         options.trustProxy !== undefined ? options.trustProxy : config.TRUST_PROXY
     ).toLowerCase();
@@ -193,8 +196,11 @@ function createAppServer(options = {}) {
 
     const INDEX_HTML = basepath.renderIndexHtml(
         fs.readFileSync(INDEX_HTML_PATH, "utf8"),
-        BASE_PATH
+        BASE_PATH,
+        PUBLIC_ORIGIN
     );
+    const ROBOTS_TXT = basepath.renderRobotsTxt(PUBLIC_ORIGIN, BASE_PATH);
+    const SITEMAP_XML = basepath.renderSitemapXml(PUBLIC_ORIGIN, BASE_PATH);
 
     // A proxy may forward the public prefix unchanged (case B) or strip it (case A).
     // Normalize before Engine.IO and Express see the request so both shapes behave
@@ -407,9 +413,19 @@ function createAppServer(options = {}) {
     app.get("/", sendIndex);
     app.get("/index.html", sendIndex);
 
+    // Search/crawler metadata endpoints (base-aware via request normalization).
+    app.get("/robots.txt", (req, res) => {
+        res.set("Cache-Control", "public, max-age=3600").type("text/plain; charset=utf-8").send(ROBOTS_TXT);
+    });
+
+    app.get("/sitemap.xml", (req, res) => {
+        res.set("Cache-Control", "public, max-age=3600").type("application/xml; charset=utf-8").send(SITEMAP_XML);
+    });
+
     // Health check for the tunnel / monitoring. 503 while shutting down.
     app.get("/healthz", (req, res) => {
         res.set("Cache-Control", "no-store");
+        res.set("X-Robots-Tag", "noindex, nofollow");
 
         if (shuttingDown || dbClosed) {
             return res.status(503).type("text/plain").send("stopping");
@@ -424,7 +440,12 @@ function createAppServer(options = {}) {
         express.static(PUBLIC_DIR, {
             etag: true,
             setHeaders(res, filePath) {
-                if (/\.(png|jpe?g|gif|webp|mp3|ogg|woff2)$/i.test(filePath)) {
+                if (/\.webmanifest$/i.test(filePath)) {
+                    res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+                    res.setHeader("Cache-Control", "no-cache");
+                } else if (/(?:og-image\.(?:png|svg)|favicon\.(?:ico|svg)|favicon-\d+x\d+\.png|apple-touch-icon\.png|web-app-manifest-\d+x\d+\.png)$/i.test(filePath)) {
+                    res.setHeader("Cache-Control", "public, max-age=86400");
+                } else if (/\.(png|jpe?g|gif|webp|mp3|ogg|woff2)$/i.test(filePath)) {
                     res.setHeader("Cache-Control", "public, max-age=604800");
                 } else {
                     res.setHeader("Cache-Control", "no-cache");
@@ -435,6 +456,7 @@ function createAppServer(options = {}) {
 
     app.get("/api/status", (req, res) => {
         res.set("Cache-Control", "no-store");
+        res.set("X-Robots-Tag", "noindex, nofollow");
 
         res.json({
             users: [...profiles.values()].filter((profile) => profile.sockets.size > 0).length,

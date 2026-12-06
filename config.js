@@ -10,6 +10,7 @@
 const path = require("path");
 require("dotenv").config({ path: path.join(__dirname, ".env"), quiet: true });
 
+const basepathLib = require("./lib/basepath");
 const guardLib = require("./lib/guard");
 const core = require("./public/js/tao-core.js");
 
@@ -50,6 +51,22 @@ function limitOverrides() {
     return overrides;
 }
 
+const ALLOWED_ORIGINS_LIST = list("ALLOWED_ORIGINS");
+
+function resolvePublicOrigin() {
+    const explicit = basepathLib.normalizeOrigin(str("PUBLIC_ORIGIN", ""));
+    if (explicit) return explicit;
+
+    for (const candidate of ALLOWED_ORIGINS_LIST) {
+        const normalized = basepathLib.normalizeOrigin(candidate);
+        if (normalized && normalized.startsWith("https://")) {
+            return normalized;
+        }
+    }
+
+    return "https://taopat.deni26.games";
+}
+
 module.exports = Object.freeze({
     // Port the HTTP/Socket.IO server listens on.
     PORT: port("PORT", 3000),
@@ -63,11 +80,15 @@ module.exports = Object.freeze({
     // Normalized to "" or "/TaoPat" (leading slash, no trailing slash).
     BASE_PATH: core.normalizeBasePath(str("BASE_PATH", "")),
 
+    // Public canonical origin (scheme + host, no trailing slash) used for
+    // canonical, Open Graph, Twitter Card, robots.txt, and sitemap.xml URLs.
+    PUBLIC_ORIGIN: resolvePublicOrigin(),
+
     // How client IPs are resolved: auto | off | on | cloudflare (see lib/guard.js).
     TRUST_PROXY: str("TRUST_PROXY", "auto").toLowerCase(),
 
     // Allowed browser Origins for sockets. Empty array = allow any origin.
-    ALLOWED_ORIGINS: list("ALLOWED_ORIGINS"),
+    ALLOWED_ORIGINS: ALLOWED_ORIGINS_LIST,
 
     // Number of SQLite backup snapshots to keep on disk.
     BACKUP_KEEP: positiveInt("BACKUP_KEEP", 14),

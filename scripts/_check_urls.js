@@ -4,6 +4,16 @@ const basepath = require("../lib/basepath");
 
 const urls = [
   "/",
+  "/robots.txt",
+  "/sitemap.xml",
+  "/favicon.ico",
+  "/favicon.svg",
+  "/apple-touch-icon.png",
+  "/assets/favicon-96x96.png",
+  "/assets/web-app-manifest-192x192.png",
+  "/assets/web-app-manifest-512x512.png",
+  "/assets/site.webmanifest",
+  "/assets/og-image.png",
   "/healthz",
   "/api/status",
   "/socket.io/socket.io.js",
