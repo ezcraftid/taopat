@@ -155,39 +155,116 @@
     <main id="stage" class="stage">
         <div class="backdrop" aria-hidden="true">
             <div class="shrine-frame"></div>
-            <div class="seal"></div>
         </div>
 
-        <header class="masthead">
-            <h1 class="wordmark">Tao<span>Pat</span></h1>
-            <p class="hint">Click, tap, or press Space to pat</p>
+        <header class="hud-header">
+            <div class="masthead">
+                <h1 class="wordmark">Tao<span>Pat</span></h1>
+                <p class="hint">Click, tap, or press Space to pat</p>
+            </div>
+
+            <div class="topbar">
+                <div class="status" data-state="connecting" role="status" aria-live="polite">
+                    <span id="connectionDot" class="status-dot" aria-hidden="true"></span>
+                    <span id="connectionText">Connecting</span>
+                </div>
+
+                <button id="collectionBtn" class="pill-btn" type="button" aria-expanded="false" aria-controls="record" aria-label="Open stamp collection book">
+                    <svg class="icon" aria-hidden="true"><use href="#i-record"></use></svg>
+                    <span id="quickStampCount" class="pill-count">0/26</span>
+                </button>
+
+                <div id="menu" class="menu" data-open="false">
+                    <button id="menuBtn" class="icon-btn" type="button" aria-expanded="false" aria-controls="menuPanel" aria-label="Open menu">
+                        <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+                    </button>
+
+                    <div id="menuPanel" class="menu-panel" role="region" aria-label="Options" hidden>
+                        <button id="recordBtn" class="menu-item" type="button" aria-expanded="false" aria-controls="record">
+                            <svg class="icon" aria-hidden="true"><use href="#i-record"></use></svg>
+                            <span class="menu-item-label">Stamp Book</span>
+                        </button>
+
+                        <button id="muteBtn" class="menu-item" type="button" aria-pressed="false" aria-label="Mute game sounds">
+                            <svg class="icon icon-sound" aria-hidden="true"><use href="#i-sound"></use></svg>
+                            <svg class="icon icon-mute" aria-hidden="true"><use href="#i-mute"></use></svg>
+                            <span class="menu-item-label">Game sounds</span>
+                            <span class="menu-item-state">On</span>
+                        </button>
+
+                        <button id="musicBtn" class="menu-item" type="button" aria-pressed="false" aria-label="Mute background music">
+                            <svg class="icon icon-music-on" aria-hidden="true"><use href="#i-music"></use></svg>
+                            <svg class="icon icon-music-off" aria-hidden="true"><use href="#i-music-off"></use></svg>
+                            <span class="menu-item-label">Music</span>
+                            <span class="menu-item-state">On</span>
+                        </button>
+
+                        <button id="quietBtn" class="menu-item" type="button" aria-pressed="false" aria-label="Enable quiet mode">
+                            <svg class="icon" aria-hidden="true"><use href="#i-quiet"></use></svg>
+                            <span class="menu-item-label">Quiet mode</span>
+                            <span class="menu-item-state">Off</span>
+                        </button>
+
+                        <button id="boardMenuBtn" class="menu-item" type="button">
+                            <svg class="icon" aria-hidden="true"><use href="#i-globe"></use></svg>
+                            <span class="menu-item-label">Leaderboard</span>
+                        </button>
+
+                        <a id="creatorLink" class="menu-item" href="https://deni26.my.id/" target="_blank" rel="noopener noreferrer">
+                            <svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg>
+                            <span class="menu-item-label">About the creator</span>
+                        </a>
+                    </div>
+                </div>
+            </div>
         </header>
 
-        <section class="tally" aria-label="Your pats">
-            <p class="tally-label">Pats by you</p>
-            <p class="tally-count"><span id="userTaps">0</span></p>
-            <p class="tally-rate"><span id="userTPS">0</span> pats/s</p>
-            <p id="pendingQueue" class="tally-queue" hidden role="status" aria-live="polite"></p>
-            <button id="nextGoalCue" class="goal-cue" type="button" hidden aria-label="View next stamp progress">
-                <span class="goal-cue-top">
-                    <span class="goal-cue-kicker">Next stamp</span>
-                    <span id="nextGoalTitle" class="goal-cue-title"></span>
-                </span>
-                <span class="goal-cue-bar"><span id="nextGoalFill" class="goal-cue-fill"></span></span>
-                <span id="nextGoalMeta" class="goal-cue-meta"></span>
-            </button>
-        </section>
+        <div class="playfield">
+            <section class="tally" aria-label="Your pats">
+                <p class="tally-label">Pats by you</p>
+                <p class="tally-count"><span id="userTaps">0</span></p>
+                <p class="tally-rate"><span id="userTPS">0</span> pats/s</p>
+                <p id="pendingQueue" class="tally-queue" hidden role="status" aria-live="polite"></p>
+                <button id="nextGoalCue" class="goal-cue" type="button" hidden aria-label="View next stamp progress">
+                    <span class="goal-cue-top">
+                        <span class="goal-cue-kicker">Next stamp</span>
+                        <span id="nextGoalTitle" class="goal-cue-title"></span>
+                    </span>
+                    <span class="goal-cue-bar"><span id="nextGoalFill" class="goal-cue-fill"></span></span>
+                    <span id="nextGoalMeta" class="goal-cue-meta"></span>
+                </button>
+            </section>
 
-        <!-- Combo readout + tier progress (driven by game.js) -->
-        <section id="combo" class="combo" hidden aria-hidden="true">
-            <p class="combo-label">Combo</p>
-            <p id="comboCount" class="combo-count">&times;0</p>
-            <span class="combo-timer"><span id="comboBar" class="combo-bar"></span></span>
-            <div class="combo-tier">
-                <span id="comboTierMeta" class="combo-tier-meta"></span>
-                <span class="combo-tier-track"><span id="comboTierBar" class="combo-tier-bar"></span></span>
+            <div class="hero-zone">
+                <div class="seal" aria-hidden="true"></div>
+
+                <!-- Only this element (and its children) counts as a tap target -->
+                <div id="character" class="character" role="button" tabindex="0" aria-label="Pat the character">
+                    <div id="characterStage" class="character-stage">
+                        <img id="characterImg" class="character-img" alt="" draggable="false" hidden>
+                        <div id="characterFallback" class="character-fallback"><span>tao-base.png<br>not found</span></div>
+                    </div>
+
+                    <div id="fxRing" class="fx-ring"></div>
+                    <div id="fxLayer" class="fx-layer" aria-hidden="true"></div>
+
+                    <div id="patHand" class="pat-hand" aria-hidden="true">
+                        <div id="patHandSprite" class="pat-hand-sprite" hidden></div>
+                    </div>
+                </div>
             </div>
-        </section>
+
+            <!-- Combo readout + tier progress (driven by game.js) -->
+            <section id="combo" class="combo" hidden aria-hidden="true">
+                <p class="combo-label">Combo</p>
+                <p id="comboCount" class="combo-count">&times;0</p>
+                <span class="combo-timer"><span id="comboBar" class="combo-bar"></span></span>
+                <div class="combo-tier">
+                    <span id="comboTierMeta" class="combo-tier-meta"></span>
+                    <span class="combo-tier-track"><span id="comboTierBar" class="combo-tier-bar"></span></span>
+                </div>
+            </section>
+        </div>
 
         <!-- Stamp shown when a record is earned (driven by game.js) -->
         <div id="stamp" class="stamp" hidden role="status" aria-live="polite">
@@ -197,77 +274,7 @@
             </span>
             <strong id="stampTitle" class="stamp-title"></strong>
         </div>
-
-        <!-- Only this element (and its children) counts as a tap target -->
-        <div id="character" class="character" role="button" tabindex="0" aria-label="Pat the character">
-            <div id="characterStage" class="character-stage">
-                <img id="characterImg" class="character-img" alt="" draggable="false" hidden>
-                <div id="characterFallback" class="character-fallback"><span>tao-base.png<br>not found</span></div>
-            </div>
-
-            <div id="fxRing" class="fx-ring"></div>
-            <div id="fxLayer" class="fx-layer" aria-hidden="true"></div>
-
-            <div id="patHand" class="pat-hand" aria-hidden="true">
-                <div id="patHandSprite" class="pat-hand-sprite" hidden></div>
-            </div>
-        </div>
     </main>
-
-    <div class="topbar">
-        <div class="status" data-state="connecting" role="status" aria-live="polite">
-            <span id="connectionDot" class="status-dot" aria-hidden="true"></span>
-            <span id="connectionText">Connecting</span>
-        </div>
-
-        <button id="collectionBtn" class="pill-btn" type="button" aria-expanded="false" aria-controls="record" aria-label="Open stamp collection book">
-            <svg class="icon" aria-hidden="true"><use href="#i-record"></use></svg>
-            <span id="quickStampCount" class="pill-count">0/26</span>
-        </button>
-
-        <div id="menu" class="menu" data-open="false">
-            <button id="menuBtn" class="icon-btn" type="button" aria-expanded="false" aria-controls="menuPanel" aria-label="Open menu">
-                <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
-            </button>
-
-            <div id="menuPanel" class="menu-panel" role="region" aria-label="Options" hidden>
-                <button id="recordBtn" class="menu-item" type="button" aria-expanded="false" aria-controls="record">
-                    <svg class="icon" aria-hidden="true"><use href="#i-record"></use></svg>
-                    <span class="menu-item-label">Stamp Book</span>
-                </button>
-
-                <button id="muteBtn" class="menu-item" type="button" aria-pressed="false" aria-label="Mute game sounds">
-                    <svg class="icon icon-sound" aria-hidden="true"><use href="#i-sound"></use></svg>
-                    <svg class="icon icon-mute" aria-hidden="true"><use href="#i-mute"></use></svg>
-                    <span class="menu-item-label">Game sounds</span>
-                    <span class="menu-item-state">On</span>
-                </button>
-
-                <button id="musicBtn" class="menu-item" type="button" aria-pressed="false" aria-label="Mute background music">
-                    <svg class="icon icon-music-on" aria-hidden="true"><use href="#i-music"></use></svg>
-                    <svg class="icon icon-music-off" aria-hidden="true"><use href="#i-music-off"></use></svg>
-                    <span class="menu-item-label">Music</span>
-                    <span class="menu-item-state">On</span>
-                </button>
-
-                <button id="quietBtn" class="menu-item" type="button" aria-pressed="false" aria-label="Enable quiet mode">
-                    <svg class="icon" aria-hidden="true"><use href="#i-quiet"></use></svg>
-                    <span class="menu-item-label">Quiet mode</span>
-                    <span class="menu-item-state">Off</span>
-                </button>
-
-                <button id="boardMenuBtn" class="menu-item" type="button">
-                    <svg class="icon" aria-hidden="true"><use href="#i-globe"></use></svg>
-                    <span class="menu-item-label">Leaderboard</span>
-                </button>
-
-                <a id="creatorLink" class="menu-item" href="https://deni26.my.id/" target="_blank" rel="noopener noreferrer">
-                    <svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg>
-                    <span class="menu-item-label">About the creator</span>
-                </a>
-            </div>
-        </div>
-    </div>
 
     <div id="musicToast" class="music-toast" hidden role="status" aria-live="polite">
         <span class="music-toast-label">Now playing</span>
@@ -329,31 +336,33 @@
             <div id="collectionBar" class="collection-progress-fill"></div>
         </div>
 
-        <dl id="recordStats" class="record-stats"></dl>
+        <div class="record-body">
+            <dl id="recordStats" class="record-stats"></dl>
 
-        <section id="nextStampsSection" class="next-stamps" aria-label="Closest stamps" hidden>
-            <h3 class="record-sub">Up Next <span id="nextStampsSub">Closest goals</span></h3>
-            <ul id="nextStampsList" class="next-stamps-list"></ul>
-        </section>
+            <section id="nextStampsSection" class="next-stamps" aria-label="Closest stamps" hidden>
+                <h3 class="record-sub">Up Next <span id="nextStampsSub">Closest goals</span></h3>
+                <ul id="nextStampsList" class="next-stamps-list"></ul>
+            </section>
 
-        <div class="collection-controls">
-            <div id="stampStateTabs" class="segment-tabs" role="group" aria-label="Filter by completion">
-                <button class="segment-btn" type="button" data-state-filter="all" aria-pressed="true">All</button>
-                <button class="segment-btn" type="button" data-state-filter="earned" aria-pressed="false">Earned</button>
-                <button class="segment-btn" type="button" data-state-filter="locked" aria-pressed="false">Locked</button>
+            <div class="collection-controls">
+                <div id="stampStateTabs" class="segment-tabs" role="group" aria-label="Filter by completion">
+                    <button class="segment-btn" type="button" data-state-filter="all" aria-pressed="true">All</button>
+                    <button class="segment-btn" type="button" data-state-filter="earned" aria-pressed="false">Earned</button>
+                    <button class="segment-btn" type="button" data-state-filter="locked" aria-pressed="false">Locked</button>
+                </div>
+
+                <div id="stampCategoryFilters" class="category-chips" role="group" aria-label="Filter by category">
+                    <button class="chip-btn" type="button" data-cat-filter="all" aria-pressed="true">All</button>
+                    <button class="chip-btn" type="button" data-cat-filter="milestone" aria-pressed="false">Milestone</button>
+                    <button class="chip-btn" type="button" data-cat-filter="combo" aria-pressed="false">Combo</button>
+                    <button class="chip-btn" type="button" data-cat-filter="speed" aria-pressed="false">Speed</button>
+                    <button class="chip-btn" type="button" data-cat-filter="session" aria-pressed="false">Session</button>
+                    <button class="chip-btn" type="button" data-cat-filter="dedication" aria-pressed="false">Dedication</button>
+                </div>
             </div>
 
-            <div id="stampCategoryFilters" class="category-chips" role="group" aria-label="Filter by category">
-                <button class="chip-btn" type="button" data-cat-filter="all" aria-pressed="true">All</button>
-                <button class="chip-btn" type="button" data-cat-filter="milestone" aria-pressed="false">Milestone</button>
-                <button class="chip-btn" type="button" data-cat-filter="combo" aria-pressed="false">Combo</button>
-                <button class="chip-btn" type="button" data-cat-filter="speed" aria-pressed="false">Speed</button>
-                <button class="chip-btn" type="button" data-cat-filter="session" aria-pressed="false">Session</button>
-                <button class="chip-btn" type="button" data-cat-filter="dedication" aria-pressed="false">Dedication</button>
-            </div>
+            <ul id="recordStamps" class="record-stamps"></ul>
         </div>
-
-        <ul id="recordStamps" class="record-stamps"></ul>
     </section>
 
     <!-- Document-relative: resolves under the deployment prefix automatically. -->

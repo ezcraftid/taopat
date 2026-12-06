@@ -75,9 +75,9 @@
     --ease-out: cubic-bezier(.2, .8, .2, 1);
 
     /* Stage geometry */
-    --bar-h: 58px;
-    --char-size: min(56dvh, 78vw, 540px);
-    --char-top: 54%;
+    --bar-h: 56px;
+    --char-fallback: min(52vh, 72vw, 480px);
+    --char-max: 540px;
     --hand-width: 72%;
     --hand-top: -18%;
 }
@@ -86,8 +86,9 @@
 
 html, body {
     margin: 0;
-    height: 100%;
-    min-height: 100svh;
+    width: 100%;
+    height: 100vh;
+    height: 100svh;
     height: 100dvh;
     overflow: hidden;
     background: var(--ink);
@@ -111,12 +112,18 @@ p { margin: 0; }
 .icon { display: block; width: 1.25em; height: 1.25em; flex: none; }
 
 /* ======================================================
-   STAGE + SHRINE BACKDROP
+   STAGE + SHRINE BACKDROP (Flow-based layout shell)
 ====================================================== */
 
 .stage {
-    position: fixed;
-    inset: 0;
+    position: relative;
+    width: 100%;
+    height: 100vh;
+    height: 100svh;
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: calc(var(--bar-h) + env(safe-area-inset-bottom));
     overflow: hidden;
     touch-action: none;
 }
@@ -124,8 +131,10 @@ p { margin: 0; }
 .backdrop {
     position: absolute;
     inset: 0;
+    z-index: 0;
+    pointer-events: none;
     background:
-        radial-gradient(circle at 50% var(--char-top), rgba(183, 40, 28, .18) 0%, rgba(23, 17, 15, 0) 58%),
+        radial-gradient(circle at 50% 54%, rgba(183, 40, 28, .18) 0%, rgba(23, 17, 15, 0) 58%),
         var(--ink);
 }
 
@@ -139,7 +148,7 @@ p { margin: 0; }
     pointer-events: none;
 }
 
-/* Subtle shrine inner border frame */
+/* Subtle shrine inner border frame respecting safe areas */
 .shrine-frame {
     position: absolute;
     inset: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) calc(var(--bar-h) + max(10px, env(safe-area-inset-bottom))) max(10px, env(safe-area-inset-left));
@@ -148,31 +157,26 @@ p { margin: 0; }
     pointer-events: none;
 }
 
-.seal {
-    position: absolute;
-    left: 50%;
-    top: var(--char-top);
-    width: calc(var(--char-size) * .9);
-    aspect-ratio: 1;
-    transform: translate(-50%, -50%);
-    border-radius: 50%;
-    background: var(--seal);
-    box-shadow:
-        0 0 0 10px var(--ink),
-        0 0 0 12px var(--seal),
-        0 0 0 22px rgba(183, 40, 28, .14);
-    transition: box-shadow var(--dur-med) var(--ease-out);
-}
-
 /* ======================================================
-   MASTHEAD + TALLY
+   UNIFIED RESPONSIVE HEADER (.hud-header = .masthead + .topbar)
+   Never collides because both share one flex/flow coordinate system.
 ====================================================== */
 
+.hud-header {
+    position: relative;
+    z-index: 12;
+    flex: none;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    padding: max(16px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) 6px max(20px, env(safe-area-inset-left));
+    pointer-events: none;
+}
+
 .masthead {
-    position: absolute;
-    z-index: 3;
-    top: max(18px, env(safe-area-inset-top));
-    left: max(20px, env(safe-area-inset-left));
+    min-width: 0;
+    flex: 1 1 auto;
     pointer-events: none;
 }
 
@@ -187,8 +191,10 @@ p { margin: 0; }
 
 .hint {
     margin-top: 6px;
+    max-width: 100%;
     font-size: 11px;
-    letter-spacing: .08em;
+    line-height: 1.35;
+    letter-spacing: .07em;
     text-transform: uppercase;
     color: var(--ash);
     transition: opacity .4s ease;
@@ -196,12 +202,41 @@ p { margin: 0; }
 
 body.has-tapped .hint { opacity: 0; }
 
+.topbar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    pointer-events: auto;
+}
+
+/* ======================================================
+   PLAYFIELD GRID (.tally + .hero-zone + .combo)
+====================================================== */
+
+.playfield {
+    position: relative;
+    z-index: 2;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(180px, 1fr) minmax(240px, 1.55fr) minmax(180px, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-areas: "tally hero combo";
+    align-items: center;
+    gap: 16px;
+    padding: 6px max(20px, env(safe-area-inset-right)) 14px max(20px, env(safe-area-inset-left));
+}
+
+/* ======================================================
+   TALLY
+====================================================== */
+
 .tally {
-    position: absolute;
-    z-index: 3;
-    left: max(20px, env(safe-area-inset-left));
-    top: calc(max(18px, env(safe-area-inset-top)) + 74px);
-    max-width: min(260px, 46vw);
+    grid-area: tally;
+    min-width: 0;
+    max-width: 100%;
+    justify-self: start;
     pointer-events: none;
 }
 
@@ -214,9 +249,11 @@ body.has-tapped .hint { opacity: 0; }
 }
 
 .tally-count {
-    font: 800 clamp(46px, 9.5vw, 118px) / .92 var(--font-display);
+    font: 800 clamp(36px, min(7.2vw, 11dvh), 108px) / .94 var(--font-display);
     font-variant-numeric: tabular-nums;
     letter-spacing: -.02em;
+    max-width: 100%;
+    overflow-wrap: anywhere;
 }
 
 .tally-rate {
@@ -232,13 +269,16 @@ body.has-tapped .hint { opacity: 0; }
     gap: 6px;
     margin-top: 8px;
     padding: 4px 8px;
+    max-width: 100%;
     border: 1px solid var(--ember);
     border-radius: var(--radius-xs);
     background: rgba(232, 131, 42, .14);
     color: var(--paper);
     font-size: 11px;
+    line-height: 1.3;
     font-variant-numeric: tabular-nums;
     letter-spacing: .03em;
+    overflow-wrap: break-word;
 }
 
 .tally-queue[data-state="full"] {
@@ -252,7 +292,7 @@ body.has-tapped .hint { opacity: 0; }
     color: var(--ash);
 }
 
-/* Compact Next Stamp Preview cue */
+/* Compact Next Stamp Preview cue (desktop only so narrow screens stay clean) */
 .goal-cue {
     display: flex;
     flex-direction: column;
@@ -323,25 +363,49 @@ body.has-tapped .hint { opacity: 0; }
     color: var(--ash);
 }
 
-@media (min-width: 960px) and (min-height: 540px) {
-    .tally {
-        top: 50%;
-        transform: translateY(-56%);
-    }
-}
-
 /* ======================================================
-   CHARACTER, PAT HAND, RING
+   HERO ZONE (Seal + Character automatically sized to free space)
 ====================================================== */
 
-.character {
+.hero-zone {
+    grid-area: hero;
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    display: grid;
+    place-items: center;
+    container-type: size;
+    pointer-events: none;
+}
+
+.seal {
     position: absolute;
-    z-index: 2;
+    z-index: 1;
     left: 50%;
-    top: var(--char-top);
-    width: var(--char-size);
-    height: var(--char-size);
+    top: 50%;
+    width: calc(var(--char-fallback) * .88);
+    width: calc(min(84cqmin, var(--char-max)) * .88);
+    aspect-ratio: 1;
     transform: translate(-50%, -50%);
+    border-radius: 50%;
+    background: var(--seal);
+    box-shadow:
+        0 0 0 10px var(--ink),
+        0 0 0 12px var(--seal),
+        0 0 0 22px rgba(183, 40, 28, .14);
+    transition: box-shadow var(--dur-med) var(--ease-out);
+    pointer-events: none;
+}
+
+.character {
+    position: relative;
+    z-index: 2;
+    width: var(--char-fallback);
+    height: var(--char-fallback);
+    width: min(84cqmin, var(--char-max));
+    height: min(84cqmin, var(--char-max));
     pointer-events: none;
     outline: none;
 }
@@ -431,27 +495,14 @@ body.has-tapped .hint { opacity: 0; }
 }
 
 /* ======================================================
-   TOP BAR (Connection status, Stamp Book quick access, Menu)
+   TOP BAR CONTROLS
 ====================================================== */
-
-.topbar {
-    position: fixed;
-    z-index: 12;
-    top: max(14px, env(safe-area-inset-top));
-    right: max(18px, env(safe-area-inset-right));
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    pointer-events: none;
-}
-
-.topbar > * { pointer-events: auto; }
 
 .status {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    min-height: 32px;
+    min-height: 36px;
     padding: 0 10px;
     border: 1px solid rgba(238, 226, 200, .14);
     border-radius: var(--radius-xs);
@@ -460,12 +511,14 @@ body.has-tapped .hint { opacity: 0; }
     letter-spacing: .09em;
     text-transform: uppercase;
     color: var(--ash);
+    white-space: nowrap;
 }
 
 /* Distinct shapes per connection state (never color-only) */
 .status-dot {
     width: 8px;
     height: 8px;
+    flex: none;
     background: var(--ember);
     transform: rotate(45deg);          /* diamond = connecting */
     transition: background var(--dur-fast) ease, transform var(--dur-fast) ease, border-radius var(--dur-fast) ease;
@@ -508,6 +561,7 @@ body.has-tapped .hint { opacity: 0; }
     font-size: 12px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
     cursor: pointer;
     transition: transform var(--dur-fast) ease, box-shadow var(--dur-fast) ease, background var(--dur-fast) ease;
 }
@@ -530,6 +584,7 @@ body.has-tapped .hint { opacity: 0; }
     width: 44px;
     height: 44px;
     padding: 0;
+    flex: none;
     border: 2px solid var(--paper);
     border-radius: var(--radius-xs);
     background: var(--ink);
@@ -567,9 +622,15 @@ body.has-tapped .hint { opacity: 0; }
 
 .menu-panel {
     position: absolute;
+    z-index: 18;
     top: calc(100% + 10px);
     right: 0;
-    min-width: 236px;
+    min-width: 232px;
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 110px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
     display: flex;
     flex-direction: column;
     padding: 6px;
@@ -640,20 +701,20 @@ body.has-tapped .hint { opacity: 0; }
     position: fixed;
     z-index: 7;
     left: 50%;
-    bottom: calc(var(--bar-h) + 14px + env(safe-area-inset-bottom));
+    bottom: calc(var(--bar-h) + 12px + env(safe-area-inset-bottom));
     transform: translateX(-50%);
     display: flex;
     align-items: baseline;
     gap: 10px;
-    max-width: calc(100vw - 24px);
-    padding: 8px 16px;
+    max-width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    padding: 8px 14px;
     border: 2px solid var(--ink);
     border-radius: var(--radius-xs);
     background: var(--paper);
     color: var(--ink);
     box-shadow: var(--shadow-seal);
     pointer-events: none;
-    white-space: nowrap;
+    overflow: hidden;
     opacity: 0;
     transition: opacity .28s ease;
 }
@@ -661,13 +722,19 @@ body.has-tapped .hint { opacity: 0; }
 .music-toast.is-shown { opacity: 1; }
 
 .music-toast-label {
+    flex: none;
     font-size: 10px;
-    letter-spacing: .14em;
+    letter-spacing: .12em;
     text-transform: uppercase;
     color: var(--paper-ink-muted);
 }
 
-.music-toast-title { font: 800 16px / 1 var(--font-display); }
+.music-toast-title {
+    font: 800 15px / 1.1 var(--font-display);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
 
 /* ======================================================
    LEADERBOARD (Ledger Sheet)
@@ -761,7 +828,7 @@ body.has-tapped .hint { opacity: 0; }
 }
 
 .board[data-open="true"] .board-panel {
-    max-height: min(62dvh, 560px);
+    max-height: min(60dvh, calc(100dvh - var(--bar-h) - 88px - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
     overflow-y: auto;
     touch-action: pan-y;
     overscroll-behavior: contain;
@@ -899,8 +966,8 @@ body.has-tapped .hint { opacity: 0; }
     transition: opacity .2s ease;
 }
 
-.seal::before { inset: -24px; border: 2px dashed var(--seal); }
-.seal::after  { inset: -38px; border: 2px solid var(--ember); }
+.seal::before { inset: -20px; border: 2px dashed var(--seal); }
+.seal::after  { inset: -32px; border: 2px solid var(--ember); }
 
 body[data-tier="1"] .seal {
     box-shadow: 0 0 0 10px var(--ink), 0 0 0 14px var(--seal), 0 0 0 26px rgba(183, 40, 28, .2);
@@ -922,11 +989,10 @@ body[data-tier="4"] .seal::after { opacity: .9; }
 ====================================================== */
 
 .combo {
-    position: absolute;
-    z-index: 3;
-    right: max(20px, env(safe-area-inset-right));
-    top: calc(max(18px, env(safe-area-inset-top)) + 74px);
-    min-width: 124px;
+    grid-area: combo;
+    min-width: 96px;
+    max-width: 100%;
+    justify-self: end;
     text-align: right;
     pointer-events: none;
 }
@@ -940,7 +1006,7 @@ body[data-tier="4"] .seal::after { opacity: .9; }
 }
 
 .combo-count {
-    font: 800 clamp(36px, 7.5vw, 84px) / .9 var(--font-display);
+    font: 800 clamp(30px, min(6.5vw, 9.5dvh), 82px) / .92 var(--font-display);
     font-variant-numeric: tabular-nums;
     color: var(--paper);
 }
@@ -973,6 +1039,7 @@ body[data-tier="4"] .seal::after { opacity: .9; }
     text-transform: uppercase;
     font-variant-numeric: tabular-nums;
     color: var(--ash);
+    white-space: nowrap;
 }
 
 .combo-tier-track {
@@ -997,35 +1064,28 @@ body[data-tier="3"] .combo-count,
 body[data-tier="4"] .combo-count { color: var(--ember); }
 body[data-tier="4"] .combo-bar { background: var(--ember); }
 
-@media (min-width: 960px) and (min-height: 540px) {
-    .combo {
-        top: 50%;
-        transform: translateY(-56%);
-    }
-}
-
 /* ======================================================
-   STAMP EARNED BANNER (with rarity accent)
+   STAMP EARNED BANNER (safe from status bar & bottom toast)
 ====================================================== */
 
 .stamp {
     position: fixed;
     z-index: 15;
     left: 50%;
-    top: max(84px, calc(var(--char-top) - var(--char-size) / 2 - 20px));
+    top: max(112px, calc(env(safe-area-inset-top) + 104px));
     transform: translate(-50%, -50%) rotate(-4deg);
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 3px;
-    padding: 10px 22px 12px;
+    max-width: calc(100vw - 32px);
+    padding: 10px 20px 12px;
     border: 3px solid var(--seal);
     border-radius: var(--radius-xs);
     background: var(--paper);
     color: var(--seal);
     box-shadow: 4px 4px 0 var(--seal);
     text-align: center;
-    white-space: nowrap;
     pointer-events: none;
 }
 
@@ -1068,11 +1128,11 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
 }
 
 .stamp-title {
-    font: 800 clamp(20px, 4.6vw, 32px) / 1.05 var(--font-display);
+    font: 800 clamp(18px, 4.4vw, 30px) / 1.05 var(--font-display);
 }
 
 /* ======================================================
-   STAMP COLLECTION BOOK (Record Modal)
+   STAMP COLLECTION BOOK (Sticky header + scrollable body)
 ====================================================== */
 
 .scrim {
@@ -1088,12 +1148,12 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);
-    width: min(640px, calc(100vw - 24px));
-    max-height: min(86dvh, 760px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    touch-action: pan-y;
-    padding: 20px;
+    width: min(640px, calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    max-height: min(86dvh, calc(100dvh - 20px - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 18px 20px;
     border: 2px solid var(--ink);
     border-radius: var(--radius-sm);
     background: var(--paper);
@@ -1102,22 +1162,24 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
 }
 
 .record-head {
+    flex: none;
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
     gap: 16px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
 }
 
 .record-head-main {
     display: flex;
     flex-direction: column;
     gap: 4px;
+    min-width: 0;
 }
 
 .record-title {
     margin: 0;
-    font: 800 26px / 1 var(--font-display);
+    font: 800 clamp(22px, 4.5vw, 26px) / 1 var(--font-display);
 }
 
 .record-subtitle {
@@ -1135,8 +1197,9 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
 .record .icon-btn:hover { background: var(--paper-2); }
 
 .collection-progress {
+    flex: none;
     height: 8px;
-    margin-bottom: 18px;
+    margin-bottom: 14px;
     border: 1px solid var(--ink);
     background: var(--paper-2);
     overflow: hidden;
@@ -1147,6 +1210,15 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
     width: 0%;
     background: var(--seal);
     transition: width var(--dur-med) var(--ease-out);
+}
+
+.record-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+    padding-right: 2px;
 }
 
 .record-stats {
@@ -1166,6 +1238,7 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
     border: 1px solid var(--paper-3);
     border-radius: var(--radius-xs);
     background: rgba(255, 255, 255, .28);
+    min-width: 0;
 }
 
 .record-stat dt {
@@ -1180,6 +1253,7 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
     font-size: 14px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
 }
 
 .record-sub {
@@ -1265,13 +1339,13 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
 
 .segment-tabs {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
 }
 
 .segment-btn {
     min-height: 36px;
-    padding: 6px 10px;
+    padding: 6px 8px;
     border: 2px solid var(--ink);
     border-radius: var(--radius-xs);
     background: transparent;
@@ -1335,7 +1409,7 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
     margin: 0;
-    padding: 0;
+    padding: 0 0 4px;
     list-style: none;
 }
 
@@ -1483,74 +1557,214 @@ body[data-tier="4"] .combo-bar { background: var(--ember); }
 }
 
 /* ======================================================
-   RESPONSIVE RULES (Mobile, Small Mobile, Short / Landscape, Zoom)
+   RESPONSIVE BREAKPOINTS (Layout-driven, not device-hardcoded)
+   1. <= 899px portrait: 2-row playfield (tally+combo above hero)
+   2. <= 639px portrait: 2-row header (brand above controls)
+   3. <= 360px narrow: tighter gaps & compact collapsed bar
+   4. <= 520px height: compact landscape / short-window 3-col mode
 ====================================================== */
 
-@media (max-width: 600px) {
+/* Tablet portrait & mobile portrait: place tally/combo above hero so hero gets full width */
+@media (max-width: 899px) and (min-height: 521px) {
     :root {
-        --char-size: min(48dvh, 80vw, 360px);
-        --char-top: 56%;
+        --char-max: 460px;
     }
 
-    .topbar { gap: 8px; right: max(12px, env(safe-area-inset-right)); }
-    .masthead { left: max(14px, env(safe-area-inset-left)); }
-    .tally {
-        left: max(14px, env(safe-area-inset-left));
-        top: calc(max(14px, env(safe-area-inset-top)) + 64px);
-    }
-    .combo {
-        right: max(14px, env(safe-area-inset-right));
-        top: calc(max(14px, env(safe-area-inset-top)) + 64px);
-        min-width: 96px;
+    .playfield {
+        grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+        grid-template-rows: auto minmax(0, 1fr);
+        grid-template-areas:
+            "tally combo"
+            "hero  hero";
+        align-items: start;
+        gap: 8px 12px;
+        padding: 8px max(18px, env(safe-area-inset-right)) 10px max(18px, env(safe-area-inset-left));
     }
 
-    /* Hide ambient goal cue on narrow screens to keep hero clean; still visible inside Stamp Book */
+    .tally-count { font-size: clamp(32px, 10vw, 72px); }
+    .combo-count { font-size: clamp(28px, 8.2vw, 56px); }
     .goal-cue { display: none; }
+}
 
-    .pill-btn { padding: 0 9px; font-size: 11px; }
-    .status { padding: 0 7px; font-size: 10px; }
+/* Mobile portrait (< 640px): stacked brand row + control row guarantees 0 header collisions */
+@media (max-width: 639px) and (min-height: 521px) {
+    :root {
+        --char-max: 400px;
+    }
 
-    .record { padding: 16px; }
+    .stage::before {
+        inset: 6px 6px calc(var(--bar-h) + 6px);
+    }
+
+    .hud-header {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+        padding: max(12px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 4px max(14px, env(safe-area-inset-left));
+    }
+
+    .wordmark { font-size: clamp(24px, 7.2vw, 32px); }
+    .hint { margin-top: 4px; font-size: 10.5px; letter-spacing: .06em; }
+
+    .topbar {
+        width: 100%;
+        flex-wrap: wrap;
+        justify-content: flex-start;
+        gap: 8px;
+    }
+
+    .topbar .menu { margin-left: auto; }
+
+    .playfield {
+        padding: 8px max(14px, env(safe-area-inset-right)) 10px max(14px, env(safe-area-inset-left));
+    }
+
+    .tally-count { font-size: clamp(28px, 9.6vw, 54px); }
+    .combo-count { font-size: clamp(24px, 7.8vw, 44px); }
+    .combo { min-width: 82px; }
+
+    .stamp {
+        top: max(156px, calc(env(safe-area-inset-top) + 148px));
+    }
+
+    .record { padding: 14px 16px; }
     .record-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .record-stamps { grid-template-columns: 1fr; }
 }
 
-@media (max-width: 380px) {
+/* Very narrow mobile (320px - 360px) */
+@media (max-width: 360px) {
+    .hud-header {
+        padding-left: max(12px, env(safe-area-inset-left));
+        padding-right: max(12px, env(safe-area-inset-right));
+        gap: 8px;
+    }
+
+    .playfield {
+        padding-left: max(12px, env(safe-area-inset-left));
+        padding-right: max(12px, env(safe-area-inset-right));
+    }
+
+    .status { padding: 0 8px; font-size: 10px; gap: 6px; }
+    .pill-btn { padding: 0 9px; font-size: 11px; gap: 5px; }
     .board-bar { padding: 0 12px; gap: 8px; }
     .bar-rank, .bar-tag { display: none; }
 }
 
-/* Short viewports, landscape mobile (e.g. 844x390), and 200% browser zoom */
+/* Short viewports, mobile landscape (568x320 .. 932x430), split windows & zoom */
 @media (max-height: 520px) {
     :root {
-        --bar-h: 48px;
-        --char-size: min(56dvh, 46vw, 280px);
-        --char-top: 46%;
+        --bar-h: 46px;
+        --char-max: 300px;
     }
 
-    .masthead { top: max(10px, env(safe-area-inset-top)); }
-    .wordmark { font-size: 22px; }
-    .hint { display: none; }
-
-    .topbar { top: max(8px, env(safe-area-inset-top)); }
-    .icon-btn, .pill-btn { height: 38px; min-height: 38px; }
-    .icon-btn { width: 38px; }
-
-    .tally {
-        top: 50%;
-        transform: translateY(-54%);
+    .hud-header {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: max(8px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 4px max(14px, env(safe-area-inset-left));
     }
-    .tally-count { font-size: clamp(36px, 9dvh, 64px); }
+
+    .masthead {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        min-width: 0;
+    }
+
+    .wordmark { font-size: clamp(20px, 3vw, 24px); flex: none; }
+    .hint {
+        margin-top: 0;
+        font-size: 10px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .topbar { gap: 8px; }
+    .status { min-height: 34px; padding: 0 8px; font-size: 10px; }
+    .icon-btn, .pill-btn { min-height: 40px; height: 40px; }
+    .icon-btn { width: 40px; }
+
+    .playfield {
+        grid-template-columns: minmax(0, 1fr) minmax(136px, 1.35fr) minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr);
+        grid-template-areas: "tally hero combo";
+        align-items: center;
+        gap: 10px;
+        padding: 2px max(14px, env(safe-area-inset-right)) 6px max(14px, env(safe-area-inset-left));
+    }
+
+    .tally-count { font-size: clamp(24px, min(6.5vw, 12.5dvh), 54px); }
+    .tally-rate { margin-top: 3px; font-size: 11px; }
+    .combo-count { font-size: clamp(22px, min(5.8vw, 11dvh), 46px); }
     .goal-cue { display: none; }
 
-    .combo {
-        top: 50%;
-        transform: translateY(-54%);
+    .stamp {
+        top: max(62px, calc(env(safe-area-inset-top) + 56px));
+        padding: 6px 14px;
     }
-    .combo-count { font-size: clamp(32px, 8dvh, 56px); }
+    .stamp-title { font-size: 18px; }
 
-    .stamp { top: 60px; padding: 6px 14px; }
-    .stamp-title { font-size: 20px; }
+    .menu-panel {
+        max-height: calc(100dvh - 64px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    }
+
+    .record {
+        padding: 12px 14px;
+    }
+    .record-head { margin-bottom: 8px; }
+    .collection-progress { margin-bottom: 10px; }
+    .record-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 12px; padding-bottom: 10px; }
+}
+
+@media (max-height: 520px) and (max-width: 680px) {
+    .hint { display: none; }
+}
+
+/* Short AND narrow (square/split-screen <= 520x520): stack tally+combo above hero */
+@media (max-height: 520px) and (max-width: 520px) {
+    .stage::before {
+        inset: 6px 6px calc(var(--bar-h) + 6px);
+    }
+
+    .playfield {
+        grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+        grid-template-rows: auto minmax(0, 1fr);
+        grid-template-areas:
+            "tally combo"
+            "hero  hero";
+        align-items: start;
+        gap: 4px 10px;
+        padding: 4px max(12px, env(safe-area-inset-right)) 6px max(12px, env(safe-area-inset-left));
+    }
+
+    .tally-count { font-size: clamp(22px, 7.5vw, 34px); }
+    .combo-count { font-size: clamp(20px, 6.8vw, 30px); }
+    .combo { min-width: 72px; }
+}
+
+@media (max-height: 520px) and (max-width: 380px) {
+    .hud-header { gap: 6px; }
+    .topbar { gap: 6px; }
+    .wordmark { font-size: 20px; }
+    .status { padding: 0 7px; font-size: 9.5px; gap: 5px; }
+    .pill-btn { padding: 0 8px; font-size: 10.5px; gap: 4px; }
+}
+
+@media (max-height: 380px) {
+    .icon-btn, .pill-btn { min-height: 36px; height: 36px; }
+    .icon-btn { width: 36px; }
+    .status { min-height: 30px; }
+    .record-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Wide desktop polish */
+@media (min-width: 1800px) {
+    :root {
+        --char-max: 580px;
+    }
 }
 
 /* ======================================================
