@@ -24,6 +24,11 @@ function port(name, fallback) {
     return Number.isInteger(value) && value > 0 && value <= 65535 ? value : fallback;
 }
 
+function positiveInt(name, fallback) {
+    const value = Number(str(name, ""));
+    return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
 function list(name) {
     return str(name, "")
         .split(",")
@@ -63,6 +68,9 @@ module.exports = Object.freeze({
 
     // Allowed browser Origins for sockets. Empty array = allow any origin.
     ALLOWED_ORIGINS: list("ALLOWED_ORIGINS"),
+
+    // Number of SQLite backup snapshots to keep on disk.
+    BACKUP_KEEP: positiveInt("BACKUP_KEEP", 14),
 
     // Overrides for LIMITS in lib/guard.js, built from LIMIT_<KEY> variables.
     LIMIT_OVERRIDES: limitOverrides()

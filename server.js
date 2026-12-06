@@ -23,411 +23,20 @@ const basepath = require("./lib/basepath");
 const config = require("./config");
 const core = require("./public/js/tao-core.js");
 
-
-// ======================================================
-// CONFIG
-// ======================================================
-
-const PORT = config.PORT;
-const HOST = config.HOST;
-const BASE_PATH = config.BASE_PATH;
-const TRUST_PROXY = config.TRUST_PROXY;
-const ALLOWED_ORIGINS = config.ALLOWED_ORIGINS;
-
-const guard = guardLib.createGuard({ limits: config.LIMIT_OVERRIDES });
-const LIMITS = guard.limits;
-
-// A profile that never tapped is not persisted, so it is dropped quickly.
-// Players who tapped stay cached longer, which also means "sessions" only grows
-// for visits separated by this much idle time (reload-spam cannot farm it).
-const PROFILE_IDLE_EMPTY_MS = 30 * 1000;
-const PROFILE_IDLE_ACTIVE_MS = 10 * 60 * 1000;
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-
-// ======================================================
-// APP
-// ======================================================
-
-const app = express();
-const server = http.createServer(app);
-
-const io = new Server(server, {
-
-    // Socket.IO stays at the origin root. A proxy that keeps the public prefix
-    // is normalized below, before Engine.IO inspects req.url.
-    path: "/socket.io/",
-
-    // Real payloads are a few bytes. The default (1 MB) invites memory abuse.
-    maxHttpBufferSize: 4 * 1024,
-
-    connectTimeout: 10000,
-
-    // Optional: lock browser sockets to your own site. Non-browser clients can
-    // omit Origin entirely, so this is NOT a cheat defense; the buckets are.
-    allowRequest: (req, callback) => {
-
-        if (!ALLOWED_ORIGINS.length) {
-            return callback(null, true);
-        }
-
-        const origin = req.headers.origin;
-
-        callback(null, !origin || ALLOWED_ORIGINS.includes(origin));
-    }
-});
-
-// CommonJS module directory. All filesystem paths below are resolved from here
-// (never from process.cwd()), so the server can be launched from any working
-// directory and still find its database, backups and static assets.
 const PROJECT_ROOT = __dirname;
 const PUBLIC_DIR = path.join(PROJECT_ROOT, "public");
 const INDEX_HTML_PATH = path.join(PUBLIC_DIR, "index.html");
 
-// Read once: the base path is fixed for the process lifetime. The optional
-// <base> tag keeps document-relative assets correct even without a trailing
-// slash (e.g. https://host/TaoPat).
-const INDEX_HTML = basepath.renderIndexHtml(
-    fs.readFileSync(INDEX_HTML_PATH, "utf8"),
-    BASE_PATH
-);
-
-// A proxy may forward the public prefix unchanged (case B) or strip it (case A).
-// Normalize before Engine.IO and Express see the request so both shapes behave
-// identically. prependListener runs before Engine.IO's request/upgrade handlers.
-if (BASE_PATH) {
-
-    const normalizeRequestPath = (req) => {
-
-        const stripped = basepath.stripBase(BASE_PATH, req.url);
-
-        if (stripped !== null) {
-            req.url = stripped;
-        }
-    };
-
-    server.prependListener("request", normalizeRequestPath);
-    server.prependListener("upgrade", normalizeRequestPath);
-}
-
-
-// ======================================================
-// DATABASE
-// ======================================================
-
-const DATA_DIR = path.join(PROJECT_ROOT, "data");
-const DB_PATH = path.join(DATA_DIR, "tapgame.db");
-
-if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, {
-        recursive: true
-    });
-}
-
-const db = new Database(DB_PATH);
-
-// SQLite optimization
-db.pragma("journal_mode = WAL");
-db.pragma("synchronous = NORMAL");
-db.pragma("busy_timeout = 5000");
-
-// Guards used by saveDatabase()/timers so nothing runs after close.
-let dbClosed = false;
-let shuttingDown = false;
-
-
-// ======================================================
-// DATABASE TABLES
-// ======================================================
-
-db.exec(`
-    CREATE TABLE IF NOT EXISTS global_stats (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        total_taps INTEGER NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS regions (
-        country_code TEXT PRIMARY KEY,
-        country_name TEXT NOT NULL,
-        flag TEXT NOT NULL,
-        total_taps INTEGER NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS users (
-        user_id TEXT PRIMARY KEY,
-        region_code TEXT NOT NULL,
-        total_taps INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-    );
-`);
-
-
-// ======================================================
-// ADDITIVE MIGRATION
-// Adds per-user stats columns without touching existing rows.
-//   v2: best_combo, best_rate, sessions, stamps
-//   v3: active_days, last_active_day (server-tracked "days played")
-// ======================================================
-
-const DB_SCHEMA_VERSION = 3;
-
-function tableHasColumn(table, column) {
-    return db
-        .prepare(`PRAGMA table_info(${table})`)
-        .all()
-        .some((c) => c.name === column);
-}
-
-function migrateDatabase() {
-
-    const wanted = [
-        ["best_combo", "INTEGER NOT NULL DEFAULT 0"],
-        ["best_rate", "INTEGER NOT NULL DEFAULT 0"],
-        ["sessions", "INTEGER NOT NULL DEFAULT 0"],
-        ["stamps", "TEXT NOT NULL DEFAULT '{}'"],
-        ["active_days", "INTEGER NOT NULL DEFAULT 0"],
-        ["last_active_day", "INTEGER NOT NULL DEFAULT 0"]
-    ];
-
-    const columns = wanted
-        .filter(([name]) => !tableHasColumn("users", name))
-        .map(([name, definition]) => `${name} ${definition}`);
-
-    if (columns.length) {
-
-        // Best-effort backup before altering. Never block startup on it.
-        try {
-            const backupDir = path.join(DATA_DIR, "backups");
-            if (!fs.existsSync(backupDir)) {
-                fs.mkdirSync(backupDir, { recursive: true });
-            }
-            db.pragma("wal_checkpoint(TRUNCATE)");
-            fs.copyFileSync(
-                DB_PATH,
-                path.join(backupDir, `tapgame-${Date.now()}.db`)
-            );
-            console.log("Database backup written before migration");
-        } catch (error) {
-            console.warn("Database backup skipped:", error.message);
-        }
-
-        const migrate = db.transaction(() => {
-            for (const column of columns) {
-                db.exec(`ALTER TABLE users ADD COLUMN ${column}`);
-            }
-        });
-
-        migrate();
-
-        console.log(
-            `Database migrated: added ${columns.length} user column(s)`
-        );
-    }
-
-    db.pragma(`user_version = ${DB_SCHEMA_VERSION}`);
-}
-
-migrateDatabase();
-
-
-// ======================================================
-// INITIAL GLOBAL ROW
-// ======================================================
-
-const existingGlobal = db
-    .prepare(`SELECT id FROM global_stats WHERE id = 1`)
-    .get();
-
-if (!existingGlobal) {
-
-    db.prepare(`
-        INSERT INTO global_stats (id, total_taps, updated_at)
-        VALUES (1, 0, ?)
-    `).run(Date.now());
-}
-
-
-// ======================================================
-// LOAD GLOBAL STATE
-// ======================================================
-
-let globalTaps =
-    db
-        .prepare(`SELECT total_taps FROM global_stats WHERE id = 1`)
-        .get()
-        ?.total_taps || 0;
-
-let globalDirty = false;
-
-
-// ======================================================
-// MEMORY STATE
-// ======================================================
-
-// clientId -> durable profile (survives reconnect, saved to SQLite).
-// A profile owns the set of socket ids currently open for it.
-const profiles = new Map();
-
-const regions = new Map();
-
-// ip -> number of open sockets (cap enforced in the connection middleware)
-const ipConnections = new Map();
-
-
-// ======================================================
-// LOAD REGIONS FROM DATABASE
-// ======================================================
-
-const savedRegions = db
-    .prepare(`
-        SELECT country_code, country_name, flag, total_taps
-        FROM regions
-    `)
-    .all();
-
-for (const region of savedRegions) {
-
-    regions.set(
-        region.country_code,
-        {
-            code: region.country_code,
-            name: region.country_name,
-            flag: region.flag,
-
-            taps: region.total_taps,
-
-            currentWindowTaps: 0,
-            tapsPerSecond: 0,
-            dirty: false
-        }
-    );
-}
-
-console.log(`Loaded ${regions.size} regions`);
-console.log(`Global taps: ${globalTaps.toLocaleString()}`);
-
-
-// ======================================================
-// STATIC FILES + RESPONSE HEADERS
-// ======================================================
-
-app.disable("x-powered-by");
-
-// Cheap, non-breaking hardening. (A strict script-src CSP is deliberately not
-// forced here: it cannot stop DevTools, only XSS, and it needs browser testing.)
-app.use((req, res, next) => {
-
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-    res.setHeader("Content-Security-Policy", "object-src 'none'; base-uri 'self'");
-
-    next();
-});
-
-// Serve the page with the deployment prefix injected. The route is registered
-// before express.static so the placeholder is never sent to a browser.
-function sendIndex(req, res) {
-
-    res.set("Cache-Control", "no-cache").type("html").send(INDEX_HTML);
-}
-
-app.get("/", sendIndex);
-app.get("/index.html", sendIndex);
-
-// Health check for the tunnel / monitoring. 503 while shutting down.
-app.get("/healthz", (req, res) => {
-
-    res.set("Cache-Control", "no-store");
-
-    if (shuttingDown || dbClosed) {
-        return res.status(503).type("text/plain").send("stopping");
-    }
-
-    res.type("text/plain").send("ok");
-});
-
-// Only public/ is exposed. The SQLite database lives in ../data, outside this
-// directory, so it can never be served as a static file.
-// Code (html/js/css) must revalidate so a deploy is visible immediately;
-// heavy media is cached for a week (rename a file to bust its cache).
-app.use(
-    express.static(PUBLIC_DIR, {
-        etag: true,
-        setHeaders(res, filePath) {
-
-            if (/\.(png|jpe?g|gif|webp|mp3|ogg|woff2)$/i.test(filePath)) {
-                res.setHeader("Cache-Control", "public, max-age=604800");
-            } else {
-                res.setHeader("Cache-Control", "no-cache");
-            }
-        }
-    })
-);
-
-
-// ======================================================
-// STATUS API
-// ======================================================
-
-app.get("/api/status", (req, res) => {
-
-    res.set("Cache-Control", "no-store");
-
-    res.json({
-        users: [...profiles.values()]
-            .filter((profile) => profile.sockets.size > 0)
-            .length,
-
-        profiles: profiles.size,
-
-        regions: regions.size,
-
-        globalTaps,
-
-        database: "SQLite"
-    });
-
-});
-
-
-// ======================================================
-// FLAG
-// ======================================================
-
-function getFlagEmoji(countryCode) {
-
-    if (
-        !countryCode ||
-        countryCode.length !== 2
-    ) {
-        return "🌐";
-    }
-
-    return countryCode
-        .toUpperCase()
-        .split("")
-        .map(
-            char =>
-                String.fromCodePoint(
-                    127397 +
-                    char.charCodeAt(0)
-                )
-        )
-        .join("");
-}
-
-
-// ======================================================
-// REGION FROM IP
-//   - cached per IP (a country rarely changes; spares the free API quota)
-//   - concurrent lookups for one IP share a single request
-//   - hard timeout and a global lookup budget, so a slow or rate-limited API
-//     can never stall connections or be driven by a flood of fake IPs
-// ======================================================
+const DB_SCHEMA_VERSION = 4;
+const ALLOWED_SCHEMA_TABLES = new Set(["users", "regions", "global_stats"]);
+
+// A profile that never tapped is not persisted, so it is dropped quickly.
+// Players who tapped stay cached for one session idle window (10 minutes).
+// A visit/session stays active across multi-tab usage and quick reloads; a new
+// session begins only after all tabs have been idle longer than SESSION_IDLE_MS.
+const PROFILE_IDLE_EMPTY_MS = 30 * 1000;
+const SESSION_IDLE_MS = 10 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const REGION_LOCAL = Object.freeze({ code: "LOCAL", name: "Local Network", flag: "🌐" });
 const REGION_UNKNOWN = Object.freeze({ code: "UNKNOWN", name: "Unknown", flag: "🌐" });
@@ -436,174 +45,49 @@ const REGION_TTL_MS = 6 * 60 * 60 * 1000;
 const REGION_FAIL_TTL_MS = 60 * 1000;
 const REGION_TIMEOUT_MS = 2500;
 
-const regionCache = new Map();      // ip -> { region, expires }
-const regionInflight = new Map();   // ip -> Promise<region>
-
-// ~40 lookups/minute sustained (ip-api's free tier allows 45).
-const lookupBudget = guardLib.createBucket(20, 40 / 60, guard.now());
-
-async function lookupRegion(ip) {
-
-    if (guardLib.takeTokens(lookupBudget, 1, guard.now()) < 1) {
-        return { region: REGION_UNKNOWN, ttl: REGION_FAIL_TTL_MS };
-    }
-
-    try {
-
-        const response =
-            await fetch(
-                `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,countryCode`,
-                { signal: AbortSignal.timeout(REGION_TIMEOUT_MS) }
-            );
-
-        const data =
-            await response.json();
-
-        if (
-            data &&
-            data.status === "success" &&
-            typeof data.countryCode === "string" &&
-            /^[A-Z]{2}$/.test(data.countryCode)
-        ) {
-
-            return {
-                region: {
-                    code: data.countryCode,
-                    name: String(data.country || data.countryCode).slice(0, 64),
-                    flag: getFlagEmoji(data.countryCode)
-                },
-                ttl: REGION_TTL_MS
-            };
-        }
-
-    } catch (error) {
-
-        console.error("IP lookup error:", error.message);
-    }
-
-    return { region: REGION_UNKNOWN, ttl: REGION_FAIL_TTL_MS };
-}
-
-function resolveRegion(ip) {
-
-    if (!ip) {
-        return Promise.resolve(REGION_UNKNOWN);
-    }
-
-    if (guardLib.isPrivateIP(ip)) {
-        return Promise.resolve(REGION_LOCAL);
-    }
-
-    const cached = regionCache.get(ip);
-
-    if (cached && cached.expires > Date.now()) {
-        return Promise.resolve(cached.region);
-    }
-
-    if (regionInflight.has(ip)) {
-        return regionInflight.get(ip);
-    }
-
-    const task = lookupRegion(ip)
-        .then(({ region, ttl }) => {
-
-            regionCache.set(ip, { region, expires: Date.now() + ttl });
-
-            while (regionCache.size > 5000) {
-                regionCache.delete(regionCache.keys().next().value);
-            }
-
-            return region;
-        })
-        .finally(() => regionInflight.delete(ip));
-
-    regionInflight.set(ip, task);
-
-    return task;
-}
+const IGNORED_LEGACY_EVENTS = new Set(["stamps", "stats"]);
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
 
-// Cloudflare adds CF-IPCountry. Trusted ONLY in cloudflare mode (origin reachable only via the tunnel).
-function regionFromCloudflare(headers) {
 
-    if (TRUST_PROXY !== "cloudflare") {
-        return null;
+// ======================================================
+// PURE HELPERS
+// ======================================================
+
+function getFlagEmoji(countryCode) {
+    if (!countryCode || countryCode.length !== 2) {
+        return "🌐";
     }
 
-    const raw = headers["cf-ipcountry"];
-    const value = Array.isArray(raw) ? raw[raw.length - 1] : raw;
-
-    if (typeof value !== "string" || !/^[A-Za-z]{2}$/.test(value)) {
-        return null;
-    }
-
-    const code = value.toUpperCase();
-
-    if (code === "XX" || code === "T1") {      // unknown / Tor
-        return null;
-    }
-
-    let name = code;
-    try { name = regionNames.of(code) || code; } catch (_) { /* keep code */ }
-
-    return { code, name, flag: getFlagEmoji(code) };
+    return countryCode
+        .toUpperCase()
+        .split("")
+        .map((char) => String.fromCodePoint(127397 + char.charCodeAt(0)))
+        .join("");
 }
-
-
-// ======================================================
-// GET / CREATE REGION
-// ======================================================
-
-function getOrCreateRegion(region) {
-
-    if (!regions.has(region.code)) {
-
-        regions.set(
-            region.code,
-            {
-                code: region.code,
-                name: region.name,
-                flag: region.flag,
-
-                taps: 0,
-
-                currentWindowTaps: 0,
-                tapsPerSecond: 0,
-                dirty: true
-            }
-        );
-    }
-
-    return regions.get(
-        region.code
-    );
-}
-
-
-// ======================================================
-// HELPERS
-// ======================================================
 
 function safeParseStamps(raw) {
-
-    if (!raw) {
+    if (!raw || typeof raw !== "string") {
         return {};
     }
 
     try {
+        const parsed = JSON.parse(raw);
 
-        const parsed =
-            JSON.parse(raw);
-
-        if (
-            parsed &&
-            typeof parsed === "object" &&
-            !Array.isArray(parsed)
-        ) {
-            return parsed;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const clean = {};
+            for (const key of Object.keys(parsed)) {
+                if (FORBIDDEN_KEYS.has(key) || key.length === 0 || key.length > 64) {
+                    continue;
+                }
+                const val = parsed[key];
+                if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+                    clean[key] = Math.floor(val);
+                }
+            }
+            return clean;
         }
-
     } catch (_) {
         /* ignore corrupt value */
     }
@@ -611,64 +95,520 @@ function safeParseStamps(raw) {
     return {};
 }
 
-// A profile is only written once it has something worth keeping, so connecting
-// with endless fresh IDs cannot bloat the database.
-function isPersistable(profile) {
-    return profile.taps > 0 || Object.keys(profile.stamps).length > 0;
-}
+function pruneBackups(backupDir, keep) {
+    const limit = Math.max(1, Number(keep) || 14);
+    try {
+        const files = fs.readdirSync(backupDir)
+            .filter((name) => /^tapgame-.*\.db$/.test(name))
+            .sort();
 
-function emitToProfile(profile, event, payload) {
-
-    for (const socketId of profile.sockets) {
-
-        const socket = io.sockets.sockets.get(socketId);
-
-        if (socket) {
-            socket.emit(event, payload);
+        for (const name of files.slice(0, Math.max(0, files.length - limit))) {
+            fs.unlinkSync(path.join(backupDir, name));
         }
+    } catch (_) {
+        /* best-effort retention */
     }
 }
 
-function kickProfile(profile) {
+let backupSeq = 0;
 
-    for (const socketId of [...profile.sockets]) {
-
-        const socket = io.sockets.sockets.get(socketId);
-
-        if (socket) {
-            socket.disconnect(true);
-        }
+function writeConsistentBackup(db, backupDir, keep) {
+    if (!fs.existsSync(backupDir)) {
+        fs.mkdirSync(backupDir, { recursive: true });
     }
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    backupSeq = (backupSeq + 1) % 100000;
+    const seq = String(backupSeq).padStart(5, "0");
+    const dest = path.join(backupDir, `tapgame-${stamp}-${process.pid}-${seq}.db`);
+    db.prepare("VACUUM INTO ?").run(dest);
+    pruneBackups(backupDir, keep);
+    return dest;
 }
 
-// Applies a penalty and disconnects the player if it crossed the ban threshold.
-function penalize(profile, points) {
 
-    if (guard.penalize(profile.id, points)) {
+// ======================================================
+// SERVER FACTORY
+// Testable in-process with isolated SQLite DB & ephemeral ports.
+// ======================================================
 
-        console.warn(
-            `Temporarily blocked client ${profile.id.slice(0, 8)} (abuse score)`
+function createAppServer(options = {}) {
+    const PORT = options.port !== undefined ? options.port : config.PORT;
+    const HOST = options.host !== undefined ? options.host : config.HOST;
+    const BASE_PATH = basepath.normalizeBasePath(
+        options.basePath !== undefined ? options.basePath : config.BASE_PATH
+    );
+    const TRUST_PROXY = String(
+        options.trustProxy !== undefined ? options.trustProxy : config.TRUST_PROXY
+    ).toLowerCase();
+    const ALLOWED_ORIGINS = Array.isArray(options.allowedOrigins)
+        ? options.allowedOrigins
+        : config.ALLOWED_ORIGINS;
+    const BACKUP_KEEP = options.backupKeep !== undefined ? options.backupKeep : config.BACKUP_KEEP;
+    const sessionIdleMs = options.sessionIdleMs !== undefined ? options.sessionIdleMs : SESSION_IDLE_MS;
+    const emptyIdleMs = options.emptyIdleMs !== undefined ? options.emptyIdleMs : PROFILE_IDLE_EMPTY_MS;
+    const silent = !!options.silent;
+    const wallClock = typeof options.wallNow === "function" ? options.wallNow : () => Date.now();
+    const lookupRegionImpl = typeof options.lookupRegion === "function" ? options.lookupRegion : null;
+    const exitFn = typeof options.exit === "function" ? options.exit : null;
+
+    const log = (...args) => { if (!silent) console.log(...args); };
+    const warn = (...args) => { if (!silent) console.warn(...args); };
+    const logError = (...args) => { if (!silent) console.error(...args); };
+
+    const guard = guardLib.createGuard({
+        limits: Object.assign({}, config.LIMIT_OVERRIDES, options.limitOverrides || {}),
+        now: options.guardNow
+    });
+    const LIMITS = guard.limits;
+
+
+    // ======================================================
+    // APP + HTTP + SOCKET.IO
+    // ======================================================
+
+    const app = express();
+    const server = http.createServer(app);
+
+    const io = new Server(server, {
+        // Socket.IO stays at the origin root. A proxy that keeps the public prefix
+        // is normalized below, before Engine.IO inspects req.url.
+        path: "/socket.io/",
+
+        // Real payloads are a few bytes. The default (1 MB) invites memory abuse.
+        maxHttpBufferSize: 4 * 1024,
+
+        connectTimeout: 10000,
+
+        // Optional: lock browser sockets to your own site. Non-browser clients can
+        // omit Origin entirely, so this is NOT a cheat defense; the buckets are.
+        allowRequest: (req, callback) => {
+            if (!ALLOWED_ORIGINS.length) {
+                return callback(null, true);
+            }
+
+            const origin = req.headers.origin;
+            callback(null, !origin || ALLOWED_ORIGINS.includes(origin));
+        }
+    });
+
+    const INDEX_HTML = basepath.renderIndexHtml(
+        fs.readFileSync(INDEX_HTML_PATH, "utf8"),
+        BASE_PATH
+    );
+
+    // A proxy may forward the public prefix unchanged (case B) or strip it (case A).
+    // Normalize before Engine.IO and Express see the request so both shapes behave
+    // identically. prependListener runs before Engine.IO's request/upgrade handlers.
+    if (BASE_PATH) {
+        const normalizeHttpRequest = (req) => {
+            if (req.method === "GET" || req.method === "HEAD") {
+                const redirectTo = basepath.redirectBareBase(BASE_PATH, req.url);
+                if (redirectTo) {
+                    req._taoRedirectTo = redirectTo;
+                    // Route to Express redirect middleware; never match Engine.IO.
+                    req.url = "/__tao_base_redirect__";
+                    return;
+                }
+            }
+
+            const stripped = basepath.stripBase(BASE_PATH, req.url);
+            if (stripped !== null) {
+                req.url = stripped;
+            }
+        };
+
+        const normalizeUpgrade = (req) => {
+            const stripped = basepath.stripBase(BASE_PATH, req.url);
+            if (stripped !== null) {
+                req.url = stripped;
+            }
+        };
+
+        server.prependListener("request", normalizeHttpRequest);
+        server.prependListener("upgrade", normalizeUpgrade);
+    }
+
+
+    // ======================================================
+    // DATABASE
+    // ======================================================
+
+    const DATA_DIR = options.dataDir || path.join(PROJECT_ROOT, "data");
+    const DB_PATH = options.dbPath || path.join(DATA_DIR, "tapgame.db");
+    const BACKUP_DIR = options.backupDir || path.join(path.dirname(DB_PATH), "backups");
+
+    const dbDir = path.dirname(DB_PATH);
+    if (!fs.existsSync(dbDir)) {
+        fs.mkdirSync(dbDir, { recursive: true });
+    }
+
+    const db = new Database(DB_PATH);
+
+    db.pragma("journal_mode = WAL");
+    db.pragma("synchronous = NORMAL");
+    db.pragma("busy_timeout = 5000");
+
+    let dbClosed = false;
+    let shuttingDown = false;
+
+
+    // ======================================================
+    // DATABASE TABLES + ADDITIVE MIGRATION
+    //   v2: best_combo, best_rate, sessions, stamps
+    //   v3: active_days, last_active_day
+    //   v4: last_seen_at (supports restart-safe session idle policy)
+    // ======================================================
+
+    db.exec(`
+        CREATE TABLE IF NOT EXISTS global_stats (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            total_taps INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
         );
 
-        kickProfile(profile);
+        CREATE TABLE IF NOT EXISTS regions (
+            country_code TEXT PRIMARY KEY,
+            country_name TEXT NOT NULL,
+            flag TEXT NOT NULL,
+            total_taps INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS users (
+            user_id TEXT PRIMARY KEY,
+            region_code TEXT NOT NULL,
+            total_taps INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+    `);
+
+    function tableHasColumn(table, column) {
+        if (!ALLOWED_SCHEMA_TABLES.has(table)) {
+            throw new Error(`Disallowed schema table: ${table}`);
+        }
+        return db
+            .prepare(`PRAGMA table_info(${table})`)
+            .all()
+            .some((c) => c.name === column);
     }
-}
+
+    function migrateDatabase() {
+        const wanted = [
+            ["best_combo", "INTEGER NOT NULL DEFAULT 0"],
+            ["best_rate", "INTEGER NOT NULL DEFAULT 0"],
+            ["sessions", "INTEGER NOT NULL DEFAULT 0"],
+            ["stamps", "TEXT NOT NULL DEFAULT '{}'"],
+            ["active_days", "INTEGER NOT NULL DEFAULT 0"],
+            ["last_active_day", "INTEGER NOT NULL DEFAULT 0"],
+            ["last_seen_at", "INTEGER NOT NULL DEFAULT 0"]
+        ];
+
+        const columns = wanted
+            .filter(([name]) => !tableHasColumn("users", name))
+            .map(([name, definition]) => `${name} ${definition}`);
+
+        if (columns.length) {
+            // Consistent online SQLite backup via VACUUM INTO before altering.
+            try {
+                const backupPath = writeConsistentBackup(db, BACKUP_DIR, BACKUP_KEEP);
+                log("Database backup written before migration:", path.basename(backupPath));
+            } catch (error) {
+                warn("Database backup skipped:", error.message);
+            }
+
+            const migrate = db.transaction(() => {
+                for (const column of columns) {
+                    db.exec(`ALTER TABLE users ADD COLUMN ${column}`);
+                }
+            });
+
+            migrate();
+
+            log(`Database migrated to schema v${DB_SCHEMA_VERSION}: added ${columns.length} user column(s)`);
+        }
+
+        db.pragma(`user_version = ${DB_SCHEMA_VERSION}`);
+    }
+
+    migrateDatabase();
 
 
-// ======================================================
-// PREPARED STATEMENTS
-// ======================================================
+    // ======================================================
+    // INITIAL GLOBAL ROW + LOAD STATE
+    // ======================================================
 
-const updateGlobal =
-    db.prepare(`
+    const existingGlobal = db
+        .prepare("SELECT id FROM global_stats WHERE id = 1")
+        .get();
+
+    if (!existingGlobal) {
+        db.prepare(
+            "INSERT INTO global_stats (id, total_taps, updated_at) VALUES (1, 0, ?)"
+        ).run(wallClock());
+    }
+
+    let globalTaps =
+        db.prepare("SELECT total_taps FROM global_stats WHERE id = 1").get()?.total_taps || 0;
+    let globalDirty = false;
+
+    const profiles = new Map();
+    const regions = new Map();
+    const ipConnections = new Map();
+
+    const savedRegions = db
+        .prepare("SELECT country_code, country_name, flag, total_taps FROM regions")
+        .all();
+
+    for (const region of savedRegions) {
+        regions.set(region.country_code, {
+            code: region.country_code,
+            name: region.country_name,
+            flag: region.flag,
+            taps: region.total_taps,
+            currentWindowTaps: 0,
+            tapsPerSecond: 0,
+            dirty: false
+        });
+    }
+
+    log(`Loaded ${regions.size} regions`);
+    log(`Global taps: ${globalTaps.toLocaleString()}`);
+
+
+    // ======================================================
+    // STATIC FILES + RESPONSE HEADERS
+    // ======================================================
+
+    app.disable("x-powered-by");
+
+    // Canonical trailing-slash redirect for bare BASE_PATH (e.g. /TaoPat -> /TaoPat/).
+    if (BASE_PATH) {
+        app.use((req, res, next) => {
+            if (req._taoRedirectTo) {
+                res.setHeader("Cache-Control", "no-cache");
+                return res.redirect(301, req._taoRedirectTo);
+            }
+            next();
+        });
+    }
+
+    app.use((req, res, next) => {
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+        res.setHeader("Content-Security-Policy", "object-src 'none'; base-uri 'self'");
+        next();
+    });
+
+    function sendIndex(req, res) {
+        res.set("Cache-Control", "no-cache").type("html").send(INDEX_HTML);
+    }
+
+    app.get("/", sendIndex);
+    app.get("/index.html", sendIndex);
+
+    // Health check for the tunnel / monitoring. 503 while shutting down.
+    app.get("/healthz", (req, res) => {
+        res.set("Cache-Control", "no-store");
+
+        if (shuttingDown || dbClosed) {
+            return res.status(503).type("text/plain").send("stopping");
+        }
+
+        res.type("text/plain").send("ok");
+    });
+
+    // Only public/ is exposed. The SQLite database lives in ../data, outside this
+    // directory, so it can never be served as a static file.
+    app.use(
+        express.static(PUBLIC_DIR, {
+            etag: true,
+            setHeaders(res, filePath) {
+                if (/\.(png|jpe?g|gif|webp|mp3|ogg|woff2)$/i.test(filePath)) {
+                    res.setHeader("Cache-Control", "public, max-age=604800");
+                } else {
+                    res.setHeader("Cache-Control", "no-cache");
+                }
+            }
+        })
+    );
+
+    app.get("/api/status", (req, res) => {
+        res.set("Cache-Control", "no-store");
+
+        res.json({
+            users: [...profiles.values()].filter((profile) => profile.sockets.size > 0).length,
+            profiles: profiles.size,
+            regions: regions.size,
+            globalTaps,
+            database: "SQLite"
+        });
+    });
+
+
+    // ======================================================
+    // REGION FROM IP
+    // ======================================================
+
+    const regionCache = new Map();      // ip -> { region, expires }
+    const regionInflight = new Map();   // ip -> Promise<region>
+    const lookupBudget = guardLib.createBucket(20, 40 / 60, guard.now());
+
+    async function defaultLookupRegion(ip) {
+        if (guardLib.takeTokens(lookupBudget, 1, guard.now()) < 1) {
+            return { region: REGION_UNKNOWN, ttl: REGION_FAIL_TTL_MS };
+        }
+
+        try {
+            const response = await fetch(
+                `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,countryCode`,
+                { signal: AbortSignal.timeout(REGION_TIMEOUT_MS) }
+            );
+
+            const data = await response.json();
+
+            if (
+                data &&
+                data.status === "success" &&
+                typeof data.countryCode === "string" &&
+                /^[A-Z]{2}$/.test(data.countryCode)
+            ) {
+                return {
+                    region: {
+                        code: data.countryCode,
+                        name: String(data.country || data.countryCode).slice(0, 64),
+                        flag: getFlagEmoji(data.countryCode)
+                    },
+                    ttl: REGION_TTL_MS
+                };
+            }
+        } catch (error) {
+            logError("IP lookup error:", error.message);
+        }
+
+        return { region: REGION_UNKNOWN, ttl: REGION_FAIL_TTL_MS };
+    }
+
+    function resolveRegion(ip) {
+        if (!ip) {
+            return Promise.resolve(REGION_UNKNOWN);
+        }
+
+        if (guardLib.isPrivateIP(ip)) {
+            return Promise.resolve(REGION_LOCAL);
+        }
+
+        const now = wallClock();
+        const cached = regionCache.get(ip);
+
+        if (cached && cached.expires > now) {
+            return Promise.resolve(cached.region);
+        }
+
+        if (regionInflight.has(ip)) {
+            return regionInflight.get(ip);
+        }
+
+        const task = (lookupRegionImpl ? lookupRegionImpl(ip) : defaultLookupRegion(ip))
+            .then(({ region, ttl }) => {
+                regionCache.set(ip, { region, expires: wallClock() + ttl });
+
+                while (regionCache.size > 5000) {
+                    regionCache.delete(regionCache.keys().next().value);
+                }
+
+                return region;
+            })
+            .finally(() => regionInflight.delete(ip));
+
+        regionInflight.set(ip, task);
+        return task;
+    }
+
+    function regionFromCloudflare(headers) {
+        if (TRUST_PROXY !== "cloudflare") {
+            return null;
+        }
+
+        const raw = headers["cf-ipcountry"];
+        const value = Array.isArray(raw) ? raw[raw.length - 1] : raw;
+
+        if (typeof value !== "string" || !/^[A-Za-z]{2}$/.test(value)) {
+            return null;
+        }
+
+        const code = value.toUpperCase();
+        if (code === "XX" || code === "T1") {
+            return null;
+        }
+
+        let name = code;
+        try { name = regionNames.of(code) || code; } catch (_) { /* keep code */ }
+
+        return { code, name, flag: getFlagEmoji(code) };
+    }
+
+    function getOrCreateRegion(region) {
+        if (!regions.has(region.code)) {
+            regions.set(region.code, {
+                code: region.code,
+                name: region.name,
+                flag: region.flag,
+                taps: 0,
+                currentWindowTaps: 0,
+                tapsPerSecond: 0,
+                dirty: true
+            });
+        }
+        return regions.get(region.code);
+    }
+
+
+    // ======================================================
+    // PROFILE HELPERS
+    // ======================================================
+
+    function isPersistable(profile) {
+        return profile.taps > 0 || Object.keys(profile.stamps).length > 0;
+    }
+
+    function emitToProfile(profile, event, payload) {
+        for (const socketId of profile.sockets) {
+            const socket = io.sockets.sockets.get(socketId);
+            if (socket) {
+                socket.emit(event, payload);
+            }
+        }
+    }
+
+    function kickProfile(profile) {
+        for (const socketId of [...profile.sockets]) {
+            const socket = io.sockets.sockets.get(socketId);
+            if (socket) {
+                socket.disconnect(true);
+            }
+        }
+    }
+
+    function penalize(profile, points) {
+        if (guard.penalize(profile.id, points)) {
+            warn(`Temporarily blocked client ${profile.id.slice(0, 8)} (abuse score)`);
+            kickProfile(profile);
+        }
+    }
+
+
+    // ======================================================
+    // PREPARED STATEMENTS
+    // ======================================================
+
+    const updateGlobal = db.prepare(`
         UPDATE global_stats
         SET total_taps = ?, updated_at = ?
         WHERE id = 1
     `);
 
-
-const updateRegion =
-    db.prepare(`
+    const updateRegion = db.prepare(`
         INSERT INTO regions (
             country_code, country_name, flag, total_taps, updated_at
         )
@@ -681,27 +621,25 @@ const updateRegion =
             updated_at = excluded.updated_at
     `);
 
-
-const selectUser =
-    db.prepare(`
+    const selectUser = db.prepare(`
         SELECT
             user_id,
             region_code,
             total_taps,
             created_at,
+            updated_at,
             best_combo,
             best_rate,
             sessions,
             stamps,
             active_days,
-            last_active_day
+            last_active_day,
+            last_seen_at
         FROM users
         WHERE user_id = ?
     `);
 
-
-const upsertUser =
-    db.prepare(`
+    const upsertUser = db.prepare(`
         INSERT INTO users (
             user_id,
             region_code,
@@ -713,9 +651,10 @@ const upsertUser =
             sessions,
             stamps,
             active_days,
-            last_active_day
+            last_active_day,
+            last_seen_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id)
         DO UPDATE SET
             region_code = excluded.region_code,
@@ -726,393 +665,314 @@ const upsertUser =
             sessions = excluded.sessions,
             stamps = excluded.stamps,
             active_days = excluded.active_days,
-            last_active_day = excluded.last_active_day
+            last_active_day = excluded.last_active_day,
+            last_seen_at = excluded.last_seen_at
     `);
 
 
-// ======================================================
-// PROFILE LOAD / CREATE
-// Every number here is server-owned. The client cannot seed or overwrite any
-// of it (the old "seedTotal" handshake field is ignored: it let anyone mint a
-// fresh clientId with up to 1,000,000 pats and every lifetime stamp).
-// ======================================================
+    // ======================================================
+    // PROFILE LOAD / CREATE & EXPLICIT SESSION POLICY
+    //   - One active visit/session starts when no session is currently active
+    //     or when the profile has been disconnected for > sessionIdleMs.
+    //   - Multi-tab: never doubles `sessions`; tabs share `visitTaps`.
+    //   - Quick reload/reconnect (<= sessionIdleMs): never doubles `sessions`
+    //     and preserves `visitTaps`.
+    //   - Idle timeout (> sessionIdleMs): starts a new session and resets
+    //     `visitTaps` to 0. Historical `sessions` values are never altered.
+    // ======================================================
 
-function loadOrCreateProfile(clientId) {
+    function loadOrCreateProfile(clientId) {
+        const now = wallClock();
+        const row = selectUser.get(clientId);
 
-    const row =
-        selectUser.get(clientId);
+        const base = {
+            id: clientId,
+            visitTaps: 0,
+            currentWindowTaps: 0,
+            tapsPerSecond: 0,
+            sockets: new Set(),
+            guard: guard.newPlayerState(),
+            dirty: false,
+            sessionActive: false,
+            lastSeen: 0
+        };
 
-    const base = {
-
-        id: clientId,
-
-        // Per-visit and transient, never persisted
-        visitTaps: 0,
-        currentWindowTaps: 0,
-        tapsPerSecond: 0,
-        sockets: new Set(),
-        guard: guard.newPlayerState(),
-        dirty: false,
-        lastSeen: Date.now()
-    };
-
-    if (row) {
+        if (row) {
+            return Object.assign(base, {
+                region: row.region_code,
+                taps: row.total_taps,
+                bestCombo: row.best_combo || 0,
+                bestRate: row.best_rate || 0,
+                sessions: row.sessions || 0,
+                firstSeen: row.created_at,
+                stamps: safeParseStamps(row.stamps),
+                activeDays: row.active_days || 0,
+                lastActiveDay: row.last_active_day || 0,
+                lastSeen: row.last_seen_at || row.updated_at || 0
+            });
+        }
 
         return Object.assign(base, {
-
-            region: row.region_code,
-
-            taps: row.total_taps,
-
-            bestCombo: row.best_combo || 0,
-
-            bestRate: row.best_rate || 0,
-
-            sessions: row.sessions || 0,
-
-            firstSeen: row.created_at,
-
-            stamps: safeParseStamps(row.stamps),
-
-            activeDays: row.active_days || 0,
-
-            lastActiveDay: row.last_active_day || 0
+            region: "UNKNOWN",
+            taps: 0,
+            bestCombo: 0,
+            bestRate: 0,
+            sessions: 0,
+            firstSeen: now,
+            stamps: {},
+            activeDays: 0,
+            lastActiveDay: 0,
+            lastSeen: 0
         });
     }
 
-    return Object.assign(base, {
+    function acquireProfile(clientId) {
+        const now = wallClock();
+        let profile = profiles.get(clientId);
 
-        region: "UNKNOWN",
+        if (!profile) {
+            profile = loadOrCreateProfile(clientId);
+            profiles.set(clientId, profile);
+        }
 
-        taps: 0,
+        // Only evaluate session transition when no socket is currently open.
+        if (profile.sockets.size === 0) {
+            const withinIdleWindow = profile.lastSeen > 0 && (now - profile.lastSeen) <= sessionIdleMs;
 
-        bestCombo: 0,
+            if (profile.sessionActive && withinIdleWindow) {
+                // Quick reload or brief network blip: same visit, keep visitTaps.
+            } else if (profile.sessions > 0 && withinIdleWindow) {
+                // Resumed shortly after a server restart: same visit, no double-count.
+                profile.sessionActive = true;
+            } else {
+                // Brand new visit (or previous visit expired after idle timeout).
+                profile.sessions += 1;
+                profile.visitTaps = 0;
+                profile.sessionActive = true;
+                profile.dirty = true;
+            }
+        }
 
-        bestRate: 0,
-
-        sessions: 0,
-
-        firstSeen: Date.now(),
-
-        stamps: {},
-
-        activeDays: 0,
-
-        lastActiveDay: 0
-    });
-}
-
-function acquireProfile(clientId) {
-
-    let profile = profiles.get(clientId);
-
-    if (!profile) {
-
-        profile = loadOrCreateProfile(clientId);
-
-        // One new "session" each time a profile is (re)loaded into memory.
-        profile.sessions += 1;
-        profile.dirty = true;
-
-        profiles.set(clientId, profile);
+        profile.lastSeen = now;
+        return profile;
     }
 
-    return profile;
-}
 
+    // ======================================================
+    // SOCKET IDENTITY + ADMISSION MIDDLEWARE
+    // ======================================================
 
-// ======================================================
-// SOCKET IDENTITY + ADMISSION MIDDLEWARE
-// Runs before "connection": rejects floods, banned IDs and connection hoarding.
-// ======================================================
+    io.use((socket, next) => {
+        const auth = socket.handshake.auth || {};
+        const rawId = auth.clientId;
+        const clientId = core.sanitizeClientId(rawId);
+        const ip = guardLib.resolveClientIP(socket.handshake, TRUST_PROXY);
+        const existing = profiles.get(clientId);
 
-io.use((socket, next) => {
-
-    const auth =
-        socket.handshake.auth || {};
-
-    const rawId =
-        auth.clientId;
-
-    const clientId =
-        core.sanitizeClientId(rawId);
-
-    const ip =
-        guardLib.resolveClientIP(socket.handshake, TRUST_PROXY);
-
-    const existing =
-        profiles.get(clientId);
-
-    const reason =
-        guard.admit({
+        const reason = guard.admit({
             ip,
             clientId,
             ipConnections: ipConnections.get(ip) || 0,
             clientSockets: existing ? existing.sockets.size : 0
         });
 
-    if (reason) {
-        return next(new Error(reason));
-    }
+        if (reason) {
+            return next(new Error(reason));
+        }
 
-    socket.data.clientId =
-        clientId;
+        socket.data.clientId = clientId;
+        socket.data.clientWasValid = core.isValidClientId(rawId);
+        socket.data.ip = ip;
 
-    socket.data.clientWasValid =
-        core.isValidClientId(rawId);
-
-    socket.data.ip =
-        ip;
-
-    next();
-});
+        next();
+    });
 
 
-// ======================================================
-// SOCKET CONNECTION
-// All listeners are registered synchronously, so no event can slip through
-// while the region lookup is pending.
-// ======================================================
+    // ======================================================
+    // SOCKET CONNECTION
+    // ======================================================
 
-// Legacy client->server events. They are accepted on the wire and ignored:
-// the server awards stamps and records best combo/rate/sessions itself.
-const IGNORED_LEGACY_EVENTS = new Set(["stamps", "stats"]);
-
-io.on(
-    "connection",
-    (socket) => {
-
-        const clientId =
-            socket.data.clientId;
-
-        const ip =
-            socket.data.ip;
-
-        const profile =
-            acquireProfile(clientId);
+    io.on("connection", (socket) => {
+        const clientId = socket.data.clientId;
+        const ip = socket.data.ip;
+        const profile = acquireProfile(clientId);
 
         profile.sockets.add(socket.id);
-        profile.lastSeen = Date.now();
+        profile.lastSeen = wallClock();
 
-        ipConnections.set(
-            ip,
-            (ipConnections.get(ip) || 0) + 1
-        );
+        ipConnections.set(ip, (ipConnections.get(ip) || 0) + 1);
 
         socket.data.regionCode = null;
         socket.data.pendingRegionTaps = 0;
 
-        const socketGuard =
-            guard.newSocketState();
+        const socketGuard = guard.newSocketState();
 
-        console.log(
-            `Connected: ${socket.id} | ${ip} | client ${clientId.slice(0, 8)}`
-        );
+        log(`Connected: ${socket.id} | ${ip} | client ${clientId.slice(0, 8)}`);
 
-        // Lifetime / dedication stamps already implied by the stored numbers.
-        // (Best values were measured by the server, so they are trustworthy.)
         if (guardLib.evaluateStamps(
             profile,
             { combo: profile.bestCombo, rate: profile.bestRate },
-            Date.now()
+            wallClock()
         ).length) {
             profile.dirty = true;
         }
 
+        // EVENT GUARD (rate limit EVERY incoming packet before allowlist/legacy ignore)
+        socket.use((packet, next) => {
+            const event = packet[0];
 
-        // ==========================================
-        // EVENT GUARD (allowlist + per-socket event rate)
-        // ==========================================
-
-        socket.use(
-            (packet, next) => {
-
-                const event =
-                    packet[0];
-
-                if (event === "tapBatch") {
-
-                    if (!guard.eventAllowed(socketGuard)) {
-                        penalize(profile, LIMITS.EVENT_FLOOD_POINTS);
-                        return;
-                    }
-
-                    return next();
-                }
-
-                if (!IGNORED_LEGACY_EVENTS.has(event)) {
-                    penalize(profile, LIMITS.UNKNOWN_EVENT_POINTS);
-                }
-
-                // Dropped: never reaches a handler.
+            if (!guard.eventAllowed(socketGuard)) {
+                penalize(profile, LIMITS.EVENT_FLOOD_POINTS);
+                return;
             }
-        );
 
-
-        // ==========================================
-        // TAP BATCH
-        // ==========================================
-
-        socket.on(
-            "tapBatch",
-            amount => {
-
-                if (!guard.isValidBatch(amount)) {
-                    penalize(profile, LIMITS.MALFORMED_POINTS);
-                    return;
-                }
-
-                const result =
-                    guard.takeTaps(profile.guard, ip, amount);
-
-                // Only taps the player's OWN bucket refused count against them.
-                // IP-level drops (many people behind one IP) are never punished.
-                if (result.droppedByPlayer > 0) {
-                    penalize(
-                        profile,
-                        result.droppedByPlayer * LIMITS.DROP_POINTS
-                    );
-                }
-
-                const granted =
-                    result.granted;
-
-                if (granted <= 0) {
-                    return;
-                }
-
-                const wallNow =
-                    Date.now();
-
-
-                // ==================================
-                // USER
-                // ==================================
-
-                profile.taps += granted;
-                profile.visitTaps += granted;
-                profile.currentWindowTaps += granted;
-                profile.dirty = true;
-
-                const today =
-                    Math.floor(wallNow / DAY_MS);
-
-                if (profile.lastActiveDay !== today) {
-                    profile.lastActiveDay = today;
-                    profile.activeDays += 1;
-                }
-
-                // Combo and speed are measured here, from granted taps only.
-                const measure =
-                    profile.guard.meter.record(granted, result.now);
-
-                if (measure.combo > profile.bestCombo) {
-                    profile.bestCombo = measure.combo;
-                }
-
-                if (measure.rate > profile.bestRate) {
-                    profile.bestRate = measure.rate;
-                }
-
-                const fresh =
-                    guardLib.evaluateStamps(profile, measure, wallNow);
-
-                if (fresh.length) {
-                    emitToProfile(profile, "stampsAccepted", fresh);
-                }
-
-
-                // ==================================
-                // REGION
-                // ==================================
-
-                const regionData =
-                    socket.data.regionCode
-                        ? regions.get(socket.data.regionCode)
-                        : null;
-
-                if (regionData) {
-
-                    regionData.taps += granted;
-                    regionData.currentWindowTaps += granted;
-                    regionData.dirty = true;
-
-                } else {
-
-                    // Region lookup still pending: credited once it resolves.
-                    socket.data.pendingRegionTaps += granted;
-                }
-
-
-                // ==================================
-                // GLOBAL
-                // ==================================
-
-                globalTaps += granted;
-                globalDirty = true;
+            if (event === "tapBatch") {
+                return next();
             }
-        );
 
+            if (!IGNORED_LEGACY_EVENTS.has(event)) {
+                penalize(profile, LIMITS.UNKNOWN_EVENT_POINTS);
+            }
+        });
 
-        // ==========================================
+        // TAP BATCH (supports optional ack callback for authoritative reconciliation)
+        socket.on("tapBatch", (amount, ack) => {
+            const reply = typeof ack === "function" ? ack : null;
+
+            if (!guard.isValidBatch(amount)) {
+                penalize(profile, LIMITS.MALFORMED_POINTS);
+                if (reply) {
+                    const live = profile.guard.meter.peek(guard.now());
+                    reply({
+                        ok: false,
+                        granted: 0,
+                        taps: profile.taps,
+                        visitTaps: profile.visitTaps,
+                        combo: live.combo,
+                        rate: live.rate,
+                        bestCombo: profile.bestCombo,
+                        bestRate: profile.bestRate
+                    });
+                }
+                return;
+            }
+
+            const result = guard.takeTaps(profile.guard, ip, amount);
+
+            if (result.droppedByPlayer > 0) {
+                penalize(profile, result.droppedByPlayer * LIMITS.DROP_POINTS);
+            }
+
+            const granted = result.granted;
+            const wallNow = wallClock();
+            profile.lastSeen = wallNow;
+
+            if (granted <= 0) {
+                if (reply) {
+                    const live = profile.guard.meter.peek(result.now);
+                    reply({
+                        ok: true,
+                        granted: 0,
+                        taps: profile.taps,
+                        visitTaps: profile.visitTaps,
+                        combo: live.combo,
+                        rate: live.rate,
+                        bestCombo: profile.bestCombo,
+                        bestRate: profile.bestRate
+                    });
+                }
+                return;
+            }
+
+            // USER
+            profile.taps += granted;
+            profile.visitTaps += granted;
+            profile.currentWindowTaps += granted;
+            profile.dirty = true;
+
+            const today = Math.floor(wallNow / DAY_MS);
+            if (profile.lastActiveDay !== today) {
+                profile.lastActiveDay = today;
+                profile.activeDays += 1;
+            }
+
+            const measure = profile.guard.meter.record(granted, result.now);
+            if (measure.combo > profile.bestCombo) {
+                profile.bestCombo = measure.combo;
+            }
+            if (measure.rate > profile.bestRate) {
+                profile.bestRate = measure.rate;
+            }
+
+            const fresh = guardLib.evaluateStamps(profile, measure, wallNow);
+            if (fresh.length) {
+                emitToProfile(profile, "stampsAccepted", fresh);
+            }
+
+            // REGION
+            const regionData = socket.data.regionCode
+                ? regions.get(socket.data.regionCode)
+                : null;
+
+            if (regionData) {
+                regionData.taps += granted;
+                regionData.currentWindowTaps += granted;
+                regionData.dirty = true;
+            } else {
+                socket.data.pendingRegionTaps += granted;
+            }
+
+            // GLOBAL
+            globalTaps += granted;
+            globalDirty = true;
+
+            if (reply) {
+                reply({
+                    ok: true,
+                    granted,
+                    taps: profile.taps,
+                    visitTaps: profile.visitTaps,
+                    combo: measure.combo,
+                    rate: measure.rate,
+                    bestCombo: profile.bestCombo,
+                    bestRate: profile.bestRate
+                });
+            }
+        });
+
         // DISCONNECT
-        // ==========================================
+        socket.on("disconnect", () => {
+            log(`Disconnected: ${socket.id}`);
 
-        socket.on(
-            "disconnect",
-            () => {
-
-                console.log(
-                    `Disconnected: ${socket.id}`
-                );
-
-                profile.sockets.delete(socket.id);
-                profile.lastSeen = Date.now();
-
-                // The visit ends when the last tab closes.
-                if (!profile.sockets.size) {
-                    profile.visitTaps = 0;
-                }
-
-                const remaining =
-                    (ipConnections.get(ip) || 1) - 1;
-
-                if (remaining > 0) {
-                    ipConnections.set(ip, remaining);
-                } else {
-                    ipConnections.delete(ip);
-                }
+            profile.sockets.delete(socket.id);
+            profile.lastSeen = wallClock();
+            if (isPersistable(profile)) {
+                profile.dirty = true;
             }
-        );
 
+            const remaining = (ipConnections.get(ip) || 1) - 1;
+            if (remaining > 0) {
+                ipConnections.set(ip, remaining);
+            } else {
+                ipConnections.delete(ip);
+            }
+        });
 
-        // ==========================================
         // REGION (async), then INITIAL STATE
-        // ==========================================
-
-        const cfRegion =
-            regionFromCloudflare(socket.handshake.headers);
+        const cfRegion = regionFromCloudflare(socket.handshake.headers);
 
         (cfRegion ? Promise.resolve(cfRegion) : resolveRegion(ip))
-            .then(region => {
+            .then((region) => {
+                const regionData = getOrCreateRegion(region);
+                socket.data.regionCode = region.code;
 
-                const regionData =
-                    getOrCreateRegion(region);
-
-                socket.data.regionCode =
-                    region.code;
-
-                // Taps that arrived before the lookup finished.
                 if (socket.data.pendingRegionTaps > 0) {
-
                     regionData.taps += socket.data.pendingRegionTaps;
                     regionData.currentWindowTaps += socket.data.pendingRegionTaps;
                     regionData.dirty = true;
-
                     socket.data.pendingRegionTaps = 0;
                 }
 
-                // The IP can change; region follows the current connection.
                 if (profile.region !== region.code) {
                     profile.region = region.code;
                     profile.dirty = true;
@@ -1122,516 +982,305 @@ io.on(
                     return;
                 }
 
-                socket.emit(
-                    "initialState",
-                    {
-
-                        user: {
-
-                            clientId:
-                                clientId,
-
-                            clientIdValid:
-                                socket.data.clientWasValid,
-
-                            taps:
-                                profile.taps,
-
-                            tapsPerSecond: 0,
-
-                            bestCombo:
-                                profile.bestCombo,
-
-                            bestRate:
-                                profile.bestRate,
-
-                            sessions:
-                                profile.sessions,
-
-                            activeDays:
-                                profile.activeDays,
-
-                            firstSeen:
-                                profile.firstSeen,
-
-                            stamps:
-                                profile.stamps
-                        },
-
-                        region: {
-
-                            code:
-                                regionData.code,
-
-                            name:
-                                regionData.name,
-
-                            flag:
-                                regionData.flag,
-
-                            taps:
-                                regionData.taps,
-
-                            tapsPerSecond:
-                                0
-                        },
-
-                        global: {
-
-                            taps:
-                                globalTaps
-                        }
-                    }
-                );
-            })
-            .catch(error => {
-
-                console.error(
-                    "Connection setup error:",
-                    error
-                );
-            });
-
-    }
-);
-
-
-// ======================================================
-// SAVE DATABASE
-// Writes only what changed (dirty flags), so cost does not grow with the number
-// of profiles ever seen.
-// ======================================================
-
-function saveDatabase() {
-
-    // Never touch the database after it has been closed.
-    if (dbClosed || !db.open) {
-        return false;
-    }
-
-    const now =
-        Date.now();
-
-    const savedRegions = [];
-    const savedProfiles = [];
-
-    try {
-
-        const transaction =
-            db.transaction(
-                () => {
-
-                    // Global
-                    if (globalDirty) {
-                        updateGlobal.run(
-                            globalTaps,
-                            now
-                        );
-                    }
-
-
-                    // Regions
-                    for (
-                        const region
-                        of regions.values()
-                    ) {
-
-                        if (!region.dirty) {
-                            continue;
-                        }
-
-                        updateRegion.run(
-                            region.code,
-                            region.name,
-                            region.flag,
-                            region.taps,
-                            now
-                        );
-
-                        savedRegions.push(region);
-                    }
-
-
-                    // Profiles
-                    for (
-                        const profile
-                        of profiles.values()
-                    ) {
-
-                        if (
-                            !profile.dirty ||
-                            !isPersistable(profile)
-                        ) {
-                            continue;
-                        }
-
-                        upsertUser.run(
-                            profile.id,
-                            profile.region,
-                            profile.taps,
-                            profile.firstSeen,
-                            now,
-                            profile.bestCombo,
-                            profile.bestRate,
-                            profile.sessions,
-                            JSON.stringify(
-                                profile.stamps || {}
-                            ),
-                            profile.activeDays,
-                            profile.lastActiveDay
-                        );
-
-                        savedProfiles.push(profile);
-                    }
-                }
-            );
-
-
-        transaction();
-
-        // Clear flags only after the transaction committed.
-        globalDirty = false;
-
-        for (const region of savedRegions) {
-            region.dirty = false;
-        }
-
-        for (const profile of savedProfiles) {
-            profile.dirty = false;
-        }
-
-        return true;
-
-    } catch (error) {
-
-        console.error(
-            "Database save error:",
-            error
-        );
-
-        return false;
-    }
-}
-
-// Drops idle profiles whose data is already safe in SQLite (or never mattered).
-function evictIdleProfiles() {
-
-    const now =
-        Date.now();
-
-    for (const [clientId, profile] of profiles) {
-
-        if (profile.sockets.size > 0) {
-            continue;
-        }
-
-        if (profile.dirty && isPersistable(profile)) {
-            continue;
-        }
-
-        const idleLimit =
-            profile.taps > 0
-                ? PROFILE_IDLE_ACTIVE_MS
-                : PROFILE_IDLE_EMPTY_MS;
-
-        if (now - profile.lastSeen > idleLimit) {
-            profiles.delete(clientId);
-        }
-    }
-}
-
-
-// ======================================================
-// PERIODIC JOBS (handles kept so shutdown can clear them)
-// ======================================================
-
-function rateTick() {
-
-    if (shuttingDown) {
-        return;
-    }
-
-    for (const profile of profiles.values()) {
-
-        profile.tapsPerSecond =
-            profile.currentWindowTaps;
-
-        profile.currentWindowTaps =
-            0;
-
-        if (profile.sockets.size > 0) {
-
-            emitToProfile(
-                profile,
-                "userStats",
-                {
-
-                    taps:
-                        profile.taps,
-
-                    tapsPerSecond:
-                        profile.tapsPerSecond
-                }
-            );
-        }
-    }
-
-
-    for (
-        const region
-        of regions.values()
-    ) {
-
-        region.tapsPerSecond =
-            region.currentWindowTaps;
-
-        region.currentWindowTaps =
-            0;
-    }
-}
-
-
-function saveTick() {
-
-    if (shuttingDown) {
-        return;
-    }
-
-    if (saveDatabase()) {
-        evictIdleProfiles();
-    }
-}
-
-
-function sweepTick() {
-
-    if (shuttingDown) {
-        return;
-    }
-
-    guard.sweep();
-}
-
-
-function leaderboardTick() {
-
-    if (shuttingDown) {
-        return;
-    }
-
-    const leaderboard =
-        [...regions.values()]
-            .sort(
-                (a, b) =>
-                    b.taps - a.taps
-            )
-            .slice(0, 20)
-            .map(region => ({
-
-                code:
-                    region.code,
-
-                name:
-                    region.name,
-
-                flag:
-                    region.flag,
-
-                taps:
-                    region.taps,
-
-                tapsPerSecond:
-                    region.tapsPerSecond
-            }));
-
-
-    io.emit(
-        "leaderboard",
-        {
-
-            global: {
-
-                taps:
-                    globalTaps
-            },
-
-            regions:
-                leaderboard
-        }
-    );
-}
-
-
-const timers = {
-
-    rate:
-        setInterval(rateTick, 1000),
-
-    save:
-        setInterval(saveTick, 1000),
-
-    leaderboard:
-        setInterval(leaderboardTick, 500),
-
-    sweep:
-        setInterval(sweepTick, 60 * 1000)
-};
-
-
-function clearTimers() {
-
-    for (const key of Object.keys(timers)) {
-
-        if (timers[key]) {
-
-            clearInterval(timers[key]);
-
-            timers[key] = null;
-        }
-    }
-}
-
-
-// ======================================================
-// GRACEFUL SHUTDOWN (idempotent)
-// ======================================================
-
-const shutdownController =
-    createShutdownController({
-
-        save: saveDatabase,
-
-        checkpoint: () =>
-            db.pragma("wal_checkpoint(TRUNCATE)"),
-
-        closeDatabase: () => {
-
-            if (dbClosed || !db.open) {
-                return;
-            }
-
-            db.close();
-
-            dbClosed = true;
-        },
-
-        closeServers: (finish) => {
-
-            try {
-
-                io.close(() => {
-
-                    try {
-
-                        server.close(() => finish(0));
-
-                    } catch (_) {
-
-                        finish(0);
+                const live = profile.guard.meter.peek(guard.now());
+
+                socket.emit("initialState", {
+                    user: {
+                        clientId,
+                        clientIdValid: socket.data.clientWasValid,
+                        taps: profile.taps,
+                        visitTaps: profile.visitTaps,
+                        combo: live.combo,
+                        tapsPerSecond: profile.tapsPerSecond,
+                        bestCombo: profile.bestCombo,
+                        bestRate: profile.bestRate,
+                        sessions: profile.sessions,
+                        activeDays: profile.activeDays,
+                        firstSeen: profile.firstSeen,
+                        stamps: profile.stamps
+                    },
+                    region: {
+                        code: regionData.code,
+                        name: regionData.name,
+                        flag: regionData.flag,
+                        taps: regionData.taps,
+                        tapsPerSecond: regionData.tapsPerSecond
+                    },
+                    global: {
+                        taps: globalTaps
                     }
                 });
-
-            } catch (_) {
-
-                finish(0);
-            }
-        },
-
-        closeTimeoutMs: 3000,
-
-        onComplete: (saved) => {
-
-            if (saved) {
-                console.log("Database saved.");
-            } else {
-                console.warn(
-                    "Database save did not complete cleanly."
-                );
-            }
-        },
-
-        onError: (error) => {
-
-            console.error(
-                "Shutdown error:",
-                error
-            );
-        },
-
-        exit: (code) => process.exit(code)
+            })
+            .catch((error) => {
+                logError("Connection setup error:", error);
+            });
     });
 
 
-function shutdown() {
+    // ======================================================
+    // SAVE DATABASE + IDLE EVICTION
+    // ======================================================
 
-    // A second SIGINT/SIGTERM must not run the close sequence again.
-    if (shuttingDown) {
-        return;
+    function saveDatabase() {
+        if (dbClosed || !db.open) {
+            return false;
+        }
+
+        const now = wallClock();
+        const savedRegions = [];
+        const savedProfiles = [];
+
+        try {
+            const transaction = db.transaction(() => {
+                if (globalDirty) {
+                    updateGlobal.run(globalTaps, now);
+                }
+
+                for (const region of regions.values()) {
+                    if (!region.dirty) continue;
+                    updateRegion.run(region.code, region.name, region.flag, region.taps, now);
+                    savedRegions.push(region);
+                }
+
+                for (const profile of profiles.values()) {
+                    if (!profile.dirty || !isPersistable(profile)) continue;
+
+                    upsertUser.run(
+                        profile.id,
+                        profile.region,
+                        profile.taps,
+                        profile.firstSeen,
+                        now,
+                        profile.bestCombo,
+                        profile.bestRate,
+                        profile.sessions,
+                        JSON.stringify(profile.stamps || {}),
+                        profile.activeDays,
+                        profile.lastActiveDay,
+                        profile.lastSeen || now
+                    );
+                    savedProfiles.push(profile);
+                }
+            });
+
+            transaction();
+
+            globalDirty = false;
+            for (const region of savedRegions) region.dirty = false;
+            for (const profile of savedProfiles) profile.dirty = false;
+
+            return true;
+        } catch (error) {
+            logError("Database save error:", error);
+            return false;
+        }
     }
 
-    shuttingDown = true;
+    function evictIdleProfiles() {
+        const now = wallClock();
 
-    // Stop every periodic job BEFORE the database is closed so no timer can
-    // call saveDatabase() after db.close().
-    clearTimers();
+        for (const [clientId, profile] of profiles) {
+            if (profile.sockets.size > 0) continue;
 
-    console.log(
-        "Saving database..."
-    );
+            // Mark session inactive and reset visitTaps once the idle window passes,
+            // even if a dirty write is still pending.
+            if (profile.sessionActive && (now - profile.lastSeen) > sessionIdleMs) {
+                profile.sessionActive = false;
+                profile.visitTaps = 0;
+            }
 
-    shutdownController.run();
-}
+            if (profile.dirty && isPersistable(profile)) continue;
 
-
-process.on(
-    "SIGINT",
-    shutdown
-);
-
-process.on(
-    "SIGTERM",
-    shutdown
-);
-
-// A stray rejected promise must not take the whole game down.
-process.on(
-    "unhandledRejection",
-    (reason) => {
-
-        console.error(
-            "Unhandled rejection:",
-            reason
-        );
+            const idleLimit = isPersistable(profile) ? sessionIdleMs : emptyIdleMs;
+            if ((now - profile.lastSeen) > idleLimit) {
+                profiles.delete(clientId);
+            }
+        }
     }
-);
 
 
-// ======================================================
-// SERVER
-// ======================================================
+    // ======================================================
+    // PERIODIC JOBS
+    // ======================================================
 
-if (TRUST_PROXY === "cloudflare" && HOST !== "127.0.0.1" && HOST !== "::1") {
-    console.warn(
-        "WARNING: TRUST_PROXY=cloudflare but HOST is not loopback. " +
-        "Anyone who can reach this port directly can spoof CF-Connecting-IP. " +
-        "Set HOST=127.0.0.1 when using Cloudflare Tunnel."
-    );
-}
+    function rateTick() {
+        if (shuttingDown) return;
 
-const listenOptions = { port: PORT };
-if (HOST) listenOptions.host = HOST;
+        const guardNow = guard.now();
 
-server.listen(
-    listenOptions,
-    () => {
+        for (const profile of profiles.values()) {
+            profile.tapsPerSecond = profile.currentWindowTaps;
+            profile.currentWindowTaps = 0;
 
-        console.log(`
+            if (profile.sockets.size > 0) {
+                const live = profile.guard.meter.peek(guardNow);
+                emitToProfile(profile, "userStats", {
+                    taps: profile.taps,
+                    tapsPerSecond: profile.tapsPerSecond,
+                    visitTaps: profile.visitTaps,
+                    combo: live.combo,
+                    bestCombo: profile.bestCombo,
+                    bestRate: profile.bestRate,
+                    sessions: profile.sessions,
+                    activeDays: profile.activeDays
+                });
+            }
+        }
+
+        for (const region of regions.values()) {
+            region.tapsPerSecond = region.currentWindowTaps;
+            region.currentWindowTaps = 0;
+        }
+    }
+
+    function saveTick() {
+        if (shuttingDown) return;
+
+        if (saveDatabase()) {
+            evictIdleProfiles();
+        }
+    }
+
+    function sweepTick() {
+        if (shuttingDown) return;
+
+        guard.sweep();
+        evictIdleProfiles();
+
+        // Keep WAL file bounded on long-running deployments.
+        if (!dbClosed && db.open) {
+            try { db.pragma("wal_checkpoint(PASSIVE)"); } catch (_) { /* ignore */ }
+        }
+    }
+
+    function leaderboardTick() {
+        if (shuttingDown) return;
+
+        const leaderboard = [...regions.values()]
+            .sort((a, b) => b.taps - a.taps)
+            .slice(0, 20)
+            .map((region) => ({
+                code: region.code,
+                name: region.name,
+                flag: region.flag,
+                taps: region.taps,
+                tapsPerSecond: region.tapsPerSecond
+            }));
+
+        io.emit("leaderboard", {
+            global: { taps: globalTaps },
+            regions: leaderboard
+        });
+    }
+
+    const timers = {
+        rate: setInterval(rateTick, options.rateTickMs || 1000),
+        save: setInterval(saveTick, options.saveTickMs || 1000),
+        leaderboard: setInterval(leaderboardTick, options.leaderboardTickMs || 500),
+        sweep: setInterval(sweepTick, options.sweepTickMs || 60 * 1000)
+    };
+
+    for (const key of Object.keys(timers)) {
+        if (timers[key] && typeof timers[key].unref === "function" && options.unrefTimers) {
+            timers[key].unref();
+        }
+    }
+
+    function clearTimers() {
+        for (const key of Object.keys(timers)) {
+            if (timers[key]) {
+                clearInterval(timers[key]);
+                timers[key] = null;
+            }
+        }
+    }
+
+
+    // ======================================================
+    // GRACEFUL SHUTDOWN (idempotent)
+    // ======================================================
+
+    const shutdownController = createShutdownController({
+        save: saveDatabase,
+        checkpoint: () => db.pragma("wal_checkpoint(TRUNCATE)"),
+        closeDatabase: () => {
+            if (dbClosed || !db.open) return;
+            db.close();
+            dbClosed = true;
+        },
+        closeServers: (finish) => {
+            try {
+                io.close(() => {
+                    try {
+                        server.close(() => finish(0));
+                    } catch (_) {
+                        finish(0);
+                    }
+                });
+            } catch (_) {
+                finish(0);
+            }
+        },
+        closeTimeoutMs: options.closeTimeoutMs || 3000,
+        onComplete: (saved) => {
+            if (saved) {
+                log("Database saved.");
+            } else {
+                warn("Database save did not complete cleanly.");
+            }
+        },
+        onError: (error) => {
+            logError("Shutdown error:", error);
+        },
+        exit: exitFn
+    });
+
+    function shutdown() {
+        if (shuttingDown) {
+            return shutdownController.done;
+        }
+        shuttingDown = true;
+        clearTimers();
+        log("Saving database...");
+        return shutdownController.run();
+    }
+
+    function start() {
+        if (TRUST_PROXY === "cloudflare" && HOST !== "127.0.0.1" && HOST !== "::1") {
+            warn(
+                "WARNING: TRUST_PROXY=cloudflare but HOST is not loopback. " +
+                "Anyone who can reach this port directly can spoof CF-Connecting-IP. " +
+                "Set HOST=127.0.0.1 when using Cloudflare Tunnel."
+            );
+        }
+
+        if (TRUST_PROXY === "cloudflare" && !ALLOWED_ORIGINS.length) {
+            warn(
+                "WARNING: TRUST_PROXY=cloudflare with empty ALLOWED_ORIGINS. " +
+                "Set ALLOWED_ORIGINS to your public site origin(s) in production. " +
+                "(Note: Origin checks restrict browser cross-site use, not non-browser scripts.)"
+            );
+        }
+
+        return new Promise((resolve, reject) => {
+            const listenOptions = { port: PORT };
+            if (HOST) listenOptions.host = HOST;
+
+            const onError = (err) => reject(err);
+            server.once("error", onError);
+
+            server.listen(listenOptions, () => {
+                server.removeListener("error", onError);
+                const addr = server.address();
+                const boundPort = addr && typeof addr === "object" ? addr.port : PORT;
+
+                log(`
 ========================================
  TAP CHARACTER SERVER
 ========================================
 
 Port:
-${PORT}
+${boundPort}
 
 Host:
 ${HOST || "all interfaces"}
@@ -1655,7 +1304,67 @@ Proxy trust mode:
 ${TRUST_PROXY}
 
 ========================================
-        `);
+                `);
 
+                resolve({ port: boundPort, address: addr });
+            });
+        });
     }
-);
+
+    return {
+        app,
+        server,
+        io,
+        db,
+        guard,
+        profiles,
+        regions,
+        timers,
+        saveDatabase,
+        evictIdleProfiles,
+        rateTick,
+        saveTick,
+        sweepTick,
+        clearTimers,
+        shutdown,
+        start,
+        get dbPath() { return DB_PATH; },
+        get backupDir() { return BACKUP_DIR; },
+        get dbClosed() { return dbClosed; },
+        get shuttingDown() { return shuttingDown; },
+        get globalTaps() { return globalTaps; }
+    };
+}
+
+
+// ======================================================
+// STANDALONE ENTRYPOINT
+// ======================================================
+
+if (require.main === module) {
+    const instance = createAppServer({
+        exit: (code) => process.exit(code)
+    });
+
+    process.on("SIGINT", () => instance.shutdown());
+    process.on("SIGTERM", () => instance.shutdown());
+
+    // A stray rejected promise must not take the whole game down.
+    process.on("unhandledRejection", (reason) => {
+        console.error("Unhandled rejection:", reason);
+    });
+
+    instance.start().catch((error) => {
+        console.error("Failed to start server:", error);
+        process.exit(1);
+    });
+}
+
+module.exports = {
+    createAppServer,
+    safeParseStamps,
+    writeConsistentBackup,
+    pruneBackups,
+    DB_SCHEMA_VERSION,
+    SESSION_IDLE_MS
+};

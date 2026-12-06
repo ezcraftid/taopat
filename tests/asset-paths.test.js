@@ -105,3 +105,42 @@ test("the local static assets the app depends on are present", () => {
         );
     }
 });
+
+test("every audio and image asset referenced in fx.js and music.js exists on disk", () => {
+    const fxSrc = fs.readFileSync(path.join(PUBLIC_DIR, "js", "fx.js"), "utf8");
+    const musicSrc = fs.readFileSync(path.join(PUBLIC_DIR, "js", "music.js"), "utf8");
+
+    const imgFiles = [...fxSrc.matchAll(/"([a-z0-9-]+\.png)"/gi)].map((m) => m[1]);
+    assert.ok(imgFiles.length > 0);
+    for (const file of imgFiles) {
+        assert.ok(
+            fs.existsSync(path.join(PUBLIC_DIR, "assets", "img", file)),
+            `fx.js references missing image: ${file}`
+        );
+    }
+
+    const audioFiles = [...fxSrc.matchAll(/"([a-z0-9-]+\.(?:ogg|mp3))"/gi)].map((m) => m[1]);
+    assert.ok(audioFiles.length > 0);
+    for (const file of audioFiles) {
+        assert.ok(
+            fs.existsSync(path.join(PUBLIC_DIR, "assets", "audio", file)),
+            `fx.js references missing audio: ${file}`
+        );
+        if (file.endsWith(".ogg")) {
+            const mp3Twin = file.replace(/\.ogg$/, ".mp3");
+            assert.ok(
+                fs.existsSync(path.join(PUBLIC_DIR, "assets", "audio", mp3Twin)),
+                `missing .mp3 fallback twin for ${file}: ${mp3Twin}`
+            );
+        }
+    }
+
+    const musicFiles = [...musicSrc.matchAll(/file:\s*"([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(musicFiles.length > 0);
+    for (const rel of musicFiles) {
+        assert.ok(
+            fs.existsSync(path.join(PUBLIC_DIR, rel)),
+            `music.js references missing track: ${rel}`
+        );
+    }
+});

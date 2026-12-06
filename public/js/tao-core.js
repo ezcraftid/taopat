@@ -190,46 +190,95 @@
     }
 
     // ------------------------------------------------------
+    // COMBO & BATCHING CONTRACT (shared client + server rules)
+    //   Leading-edge 250 ms pacing lets single/spaced taps reach the server
+    //   immediately, so client and server share one 1200 ms combo window
+    //   without loosening the server token bucket.
+    // ------------------------------------------------------
+    const COMBO_GAP_MS = 1200;
+    const RATE_WINDOW_MS = 1000;
+    const BATCH_INTERVAL_MS = 250;
+    const MAX_TAPS_PER_BATCH = 6;
+    const COMBO_TIERS = Object.freeze([10, 25, 50, 100]);
+
+    function comboTierFor(combo) {
+        const value = Number(combo) || 0;
+        let tier = 0;
+        for (let i = 0; i < COMBO_TIERS.length; i++) {
+            if (value >= COMBO_TIERS[i]) tier = i + 1;
+        }
+        return tier;
+    }
+
+    function nextComboTierInfo(combo) {
+        const value = Math.max(0, Number(combo) || 0);
+        for (let i = 0; i < COMBO_TIERS.length; i++) {
+            if (value < COMBO_TIERS[i]) {
+                const prev = i === 0 ? 0 : COMBO_TIERS[i - 1];
+                return {
+                    tier: i,
+                    nextTier: i + 1,
+                    prevThreshold: prev,
+                    nextThreshold: COMBO_TIERS[i],
+                    remaining: COMBO_TIERS[i] - value,
+                    progress: Math.min(1, Math.max(0, (value - prev) / (COMBO_TIERS[i] - prev)))
+                };
+            }
+        }
+        return {
+            tier: COMBO_TIERS.length,
+            nextTier: null,
+            prevThreshold: COMBO_TIERS[COMBO_TIERS.length - 1],
+            nextThreshold: null,
+            remaining: 0,
+            progress: 1
+        };
+    }
+
+    // ------------------------------------------------------
     // ACHIEVEMENTS (single source of truth for client + server)
     //   category: milestone | combo | speed | session | dedication
+    //   rarity:   common | uncommon | rare | epic | legendary
     //   exactly one threshold key is set per entry
     // ------------------------------------------------------
+    const RARITIES = Object.freeze(["common", "uncommon", "rare", "epic", "legendary"]);
+
     const ACHIEVEMENTS = [
         // Lifetime milestones (server-authoritative total)
-        { id: "pats-1",      title: "First Pat",       desc: "Pat once",                     category: "milestone",  total: 1 },
-        { id: "pats-100",    title: "100 Pats",        desc: "Reach 100 lifetime pats",      category: "milestone",  total: 100 },
-        { id: "pats-500",    title: "500 Pats",        desc: "Reach 500 lifetime pats",      category: "milestone",  total: 500 },
-        { id: "pats-1000",   title: "1,000 Pats",      desc: "Reach 1,000 lifetime pats",    category: "milestone",  total: 1000 },
-        { id: "pats-2500",   title: "2,500 Pats",      desc: "Reach 2,500 lifetime pats",    category: "milestone",  total: 2500 },
-        { id: "pats-5000",   title: "5,000 Pats",      desc: "Reach 5,000 lifetime pats",    category: "milestone",  total: 5000 },
-        { id: "pats-10000",  title: "10,000 Pats",     desc: "Reach 10,000 lifetime pats",   category: "milestone",  total: 10000 },
-        { id: "pats-25000",  title: "25,000 Pats",     desc: "Reach 25,000 lifetime pats",   category: "milestone",  total: 25000 },
-        { id: "pats-50000",  title: "50,000 Pats",     desc: "Reach 50,000 lifetime pats",   category: "milestone",  total: 50000 },
-        { id: "pats-100000", title: "100,000 Pats",    desc: "Reach 100,000 lifetime pats",  category: "milestone",  total: 100000 },
+        { id: "pats-1",      title: "First Pat",       desc: "Pat once",                     category: "milestone",  rarity: "common",    total: 1 },
+        { id: "pats-100",    title: "100 Pats",        desc: "Reach 100 lifetime pats",      category: "milestone",  rarity: "common",    total: 100 },
+        { id: "pats-500",    title: "500 Pats",        desc: "Reach 500 lifetime pats",      category: "milestone",  rarity: "uncommon",  total: 500 },
+        { id: "pats-1000",   title: "1,000 Pats",      desc: "Reach 1,000 lifetime pats",    category: "milestone",  rarity: "uncommon",  total: 1000 },
+        { id: "pats-2500",   title: "2,500 Pats",      desc: "Reach 2,500 lifetime pats",    category: "milestone",  rarity: "rare",      total: 2500 },
+        { id: "pats-5000",   title: "5,000 Pats",      desc: "Reach 5,000 lifetime pats",    category: "milestone",  rarity: "rare",      total: 5000 },
+        { id: "pats-10000",  title: "10,000 Pats",     desc: "Reach 10,000 lifetime pats",   category: "milestone",  rarity: "epic",      total: 10000 },
+        { id: "pats-25000",  title: "25,000 Pats",     desc: "Reach 25,000 lifetime pats",   category: "milestone",  rarity: "epic",      total: 25000 },
+        { id: "pats-50000",  title: "50,000 Pats",     desc: "Reach 50,000 lifetime pats",   category: "milestone",  rarity: "legendary", total: 50000 },
+        { id: "pats-100000", title: "100,000 Pats",    desc: "Reach 100,000 lifetime pats",  category: "milestone",  rarity: "legendary", total: 100000 },
 
         // Combo milestones (consecutive taps within the combo window)
-        { id: "combo-10",    title: "Combo \u00d710",  desc: "Reach a \u00d710 combo",       category: "combo",      combo: 10 },
-        { id: "combo-25",    title: "Combo \u00d725",  desc: "Reach a \u00d725 combo",       category: "combo",      combo: 25 },
-        { id: "combo-50",    title: "Combo \u00d750",  desc: "Reach a \u00d750 combo",       category: "combo",      combo: 50 },
-        { id: "combo-100",   title: "Combo \u00d7100", desc: "Reach a \u00d7100 combo",      category: "combo",      combo: 100 },
-        { id: "combo-200",   title: "Combo \u00d7200", desc: "Reach a \u00d7200 combo",      category: "combo",      combo: 200 },
+        { id: "combo-10",    title: "Combo \u00d710",  desc: "Reach a \u00d710 combo",       category: "combo",      rarity: "common",    combo: 10 },
+        { id: "combo-25",    title: "Combo \u00d725",  desc: "Reach a \u00d725 combo",       category: "combo",      rarity: "uncommon",  combo: 25 },
+        { id: "combo-50",    title: "Combo \u00d750",  desc: "Reach a \u00d750 combo",       category: "combo",      rarity: "rare",      combo: 50 },
+        { id: "combo-100",   title: "Combo \u00d7100", desc: "Reach a \u00d7100 combo",      category: "combo",      rarity: "epic",      combo: 100 },
+        { id: "combo-200",   title: "Combo \u00d7200", desc: "Reach a \u00d7200 combo",      category: "combo",      rarity: "legendary", combo: 200 },
 
         // Sustained speed (taps within a rolling 1s window)
-        { id: "rate-8",      title: "8 Pats/s",        desc: "Sustain 8 pats/s",             category: "speed",      rate: 8 },
-        { id: "rate-12",     title: "12 Pats/s",       desc: "Sustain 12 pats/s",            category: "speed",      rate: 12 },
-        { id: "rate-16",     title: "16 Pats/s",       desc: "Sustain 16 pats/s",            category: "speed",      rate: 16 },
-        { id: "rate-20",     title: "20 Pats/s",       desc: "Sustain 20 pats/s",            category: "speed",      rate: 20 },
+        { id: "rate-8",      title: "8 Pats/s",        desc: "Sustain 8 pats/s",             category: "speed",      rarity: "common",    rate: 8 },
+        { id: "rate-12",     title: "12 Pats/s",       desc: "Sustain 12 pats/s",            category: "speed",      rarity: "uncommon",  rate: 12 },
+        { id: "rate-16",     title: "16 Pats/s",       desc: "Sustain 16 pats/s",            category: "speed",      rarity: "rare",      rate: 16 },
+        { id: "rate-20",     title: "20 Pats/s",       desc: "Sustain 20 pats/s",            category: "speed",      rarity: "epic",      rate: 20 },
 
         // Session goals (pats during a single visit)
-        { id: "session-100",  title: "Warming Up",     desc: "Pat 100 times in one visit",   category: "session",    session: 100 },
-        { id: "session-500",  title: "Hot Streak",     desc: "Pat 500 times in one visit",   category: "session",    session: 500 },
-        { id: "session-1000", title: "Marathon",       desc: "Pat 1,000 times in one visit", category: "session",    session: 1000 },
+        { id: "session-100",  title: "Warming Up",     desc: "Pat 100 times in one visit",   category: "session",    rarity: "common",    session: 100 },
+        { id: "session-500",  title: "Hot Streak",     desc: "Pat 500 times in one visit",   category: "session",    rarity: "rare",      session: 500 },
+        { id: "session-1000", title: "Marathon",       desc: "Pat 1,000 times in one visit", category: "session",    rarity: "epic",      session: 1000 },
 
-        // Dedication (return play). Tracked client-side, capped server-side.
-        { id: "sessions-5",  title: "Regular",         desc: "Play across 5 visits",         category: "dedication", sessions: 5 },
-        { id: "sessions-25", title: "Devoted",         desc: "Play across 25 visits",        category: "dedication", sessions: 25 },
-        { id: "days-7",      title: "Week of Patting", desc: "Pat on 7 different days",      category: "dedication", days: 7 },
-        { id: "days-30",     title: "Month of Patting",desc: "Pat on 30 different days",     category: "dedication", days: 30 }
+        // Dedication (return play). Server-tracked across visits and UTC active days.
+        { id: "sessions-5",  title: "Regular",         desc: "Play across 5 visits",         category: "dedication", rarity: "uncommon",  sessions: 5 },
+        { id: "sessions-25", title: "Devoted",         desc: "Play across 25 visits",        category: "dedication", rarity: "rare",      sessions: 25 },
+        { id: "days-7",      title: "Week of Patting", desc: "Pat on 7 different days",      category: "dedication", rarity: "rare",      days: 7 },
+        { id: "days-30",     title: "Month of Patting",desc: "Pat on 30 different days",     category: "dedication", rarity: "legendary", days: 30 }
     ];
 
     const THRESHOLD_KEYS = ["total", "combo", "rate", "session", "sessions", "days"];
@@ -268,6 +317,36 @@
         return ACHIEVEMENTS.some((a) => a.id === id);
     }
 
+    // Returns up to `limit` unearned achievements closest to completion (highest
+    // completion ratio first, then lowest remaining target). Picks at most one
+    // per threshold key so the preview highlights varied, actionable goals.
+    function closestAchievements(achievements, unlocked, stats, limit) {
+        const cap = Math.max(1, Number(limit) || 3);
+        const byKey = new Map();
+
+        for (const a of achievements) {
+            if (unlocked && Object.prototype.hasOwnProperty.call(unlocked, a.id)) continue;
+            const p = progressFor(a, stats);
+            if (!p || p.target <= 0) continue;
+            const ratio = p.value / p.target;
+            const remaining = Math.max(0, p.target - p.value);
+            const prev = byKey.get(p.key);
+            if (!prev || p.target < prev.progress.target) {
+                byKey.set(p.key, { achievement: a, progress: p, ratio, remaining });
+            }
+        }
+
+        return [...byKey.values()]
+            .sort((a, b) => {
+                // Always surface a 1-tap starter goal (e.g. First Pat) before multi-visit goals.
+                const aStarter = a.progress.target === 1 ? 1 : 0;
+                const bStarter = b.progress.target === 1 ? 1 : 0;
+                if (aStarter !== bStarter) return bStarter - aStarter;
+                return (b.ratio - a.ratio) || (a.remaining - b.remaining);
+            })
+            .slice(0, cap);
+    }
+
     // ------------------------------------------------------
     // MUSIC TRACK SELECTION (avoid immediate repeat)
     // ------------------------------------------------------
@@ -297,12 +376,21 @@
         setBasePath,
         basePath,
         appUrl,
+        COMBO_GAP_MS,
+        RATE_WINDOW_MS,
+        BATCH_INTERVAL_MS,
+        MAX_TAPS_PER_BATCH,
+        COMBO_TIERS,
+        comboTierFor,
+        nextComboTierInfo,
+        RARITIES,
         ACHIEVEMENTS,
         thresholdOf,
         isUnlocked,
         newlyUnlocked,
         progressFor,
         isKnownAchievement,
+        closestAchievements,
         pickIndexAvoidingRepeat
     };
 

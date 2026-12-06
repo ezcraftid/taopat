@@ -6,8 +6,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const Database = require("better-sqlite3");
+const config = require("../config");
 
-const KEEP = Number(process.env.BACKUP_KEEP) || 14;
+const KEEP = config.BACKUP_KEEP;
 const root = path.join(__dirname, "..");
 const source = path.join(root, "data", "tapgame.db");
 const dir = path.join(root, "data", "backups");

@@ -1,8 +1,7 @@
 // public/js/menu.js
-// Compact, accessible dropdown that groups the secondary actions. Opening and
-// closing is animated with CSS; Escape and outside clicks close it. Choosing a
-// menu item never counts as a pat because pats are only registered on the
-// character element in app.js.
+// Accessible disclosure popover for secondary actions.
+// Uses standard button/link semantics (no partial ARIA role="menu"), closes on
+// outside clicks and Escape, and keeps toggle switches open for convenience.
 (() => {
     "use strict";
 
@@ -19,9 +18,12 @@
 
     function setOpen(open) {
         menu.dataset.open = String(open);
+        panel.hidden = !open;
         btn.setAttribute("aria-expanded", String(open));
         btn.setAttribute("aria-label", open ? "Close menu" : "Open menu");
     }
+
+    setOpen(false);
 
     btn.addEventListener("click", () => setOpen(!isOpen()));
 
@@ -32,7 +34,7 @@
         setOpen(false);
     });
 
-    // Escape closes and returns focus to the trigger.
+    // Escape closes and returns focus to the menu button.
     document.addEventListener("keydown", (event) => {
         if (event.key === "Escape" && isOpen()) {
             setOpen(false);
@@ -40,12 +42,13 @@
         }
     });
 
-    // Toggles stay open so both mute switches can be changed in one visit;
-    // navigation-style items close the menu.
+    // Toggles stay open so multiple preferences can be adjusted in one visit;
+    // navigation / sheet items close the popover.
+    const KEEP_OPEN_IDS = new Set(["muteBtn", "musicBtn", "quietBtn"]);
     panel.addEventListener("click", (event) => {
         const item = event.target.closest(".menu-item");
         if (!item) return;
-        if (item.id === "muteBtn" || item.id === "musicBtn") return;
+        if (KEEP_OPEN_IDS.has(item.id)) return;
         setOpen(false);
     });
 
@@ -61,6 +64,7 @@
     window.TaoMenu = {
         isOpen,
         open: () => setOpen(true),
-        close: () => setOpen(false)
+        close: () => setOpen(false),
+        focusTrigger: () => btn.focus()
     };
 })();

@@ -1,8 +1,12 @@
 const http = require("http");
+const { PORT, BASE_PATH } = require("../config");
+const basepath = require("../lib/basepath");
 
 const urls = [
   "/",
   "/healthz",
+  "/api/status",
+  "/socket.io/socket.io.js",
   "/css/style.css",
   "/js/app.js",
   "/js/fx.js",
@@ -18,24 +22,25 @@ const urls = [
   "/assets/audio/pat.mp3",
   "/assets/audio/pat1.mp3",
   "/assets/audio/pat2.mp3",
+  "/assets/audio/unwelcome-school.mp3",
   "/assets/fonts/ShipporiMinchoB1-ExtraBold.woff2",
   "/assets/fonts/IBMPlexMono-Regular.woff2",
   "/assets/fonts/IBMPlexMono-SemiBold.woff2",
 ];
 
 let pass = 0, fail = 0;
-const { PORT } = require("../config");
 
-async function check(path) {
+async function check(route) {
+  const fullPath = basepath.withBase(BASE_PATH, route);
   return new Promise((resolve) => {
-    http.get(`http://localhost:${PORT}${path}`, (res) => {
+    http.get(`http://localhost:${PORT}${fullPath}`, (res) => {
       res.resume();
-      if (res.statusCode === 200) { pass++; console.log(`  OK  ${path}`); }
-      else { fail++; console.log(`FAIL  ${path} -> ${res.statusCode}`); }
+      if (res.statusCode === 200) { pass++; console.log(`  OK  ${fullPath}`); }
+      else { fail++; console.log(`FAIL  ${fullPath} -> ${res.statusCode}`); }
       resolve();
     }).on("error", (e) => {
       fail++;
-      console.log(`ERR   ${path} -> ${e.message}`);
+      console.log(`ERR   ${fullPath} -> ${e.message}`);
       resolve();
     });
   });

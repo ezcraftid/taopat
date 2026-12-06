@@ -197,6 +197,47 @@ test("meter: combo continues inside the gap and resets after it", () => {
     assert.strictEqual(meter.record(3, 250 + g.LIMITS.COMBO_GAP_MS * 3).combo, 3); // pause: reset
 });
 
+test("meter: deterministic combo boundary, batching, network delay and peek", () => {
+    const meter = g.createMeter(g.LIMITS);
+    const gap = g.LIMITS.COMBO_GAP_MS;
+
+    assert.deepStrictEqual(meter.peek(0), { combo: 0, rate: 0 });
+    assert.strictEqual(meter.record(1, 1000).combo, 1);
+    // Below gap
+    assert.strictEqual(meter.record(4, 1000 + gap - 1).combo, 5);
+    // Exactly at gap
+    assert.strictEqual(meter.record(6, 1000 + gap - 1 + gap).combo, 11);
+    assert.strictEqual(meter.peek(1000 + gap - 1 + gap + gap).combo, 11);
+    // Above gap (e.g., network delay or background tab) -> peek drops to 0, next record resets
+    assert.strictEqual(meter.peek(1000 + gap - 1 + gap + gap + 1).combo, 0);
+    assert.strictEqual(meter.record(2, 1000 + gap - 1 + gap + gap + 1).combo, 2);
+});
+
+test("violation tracker protects active bans against key-flood eviction", () => {
+    const clock = fakeClock();
+    const guard = g.createGuard({
+        now: clock,
+        limits: { MAX_TRACKED_KEYS: 25, BAN_SCORE: 10, BAN_MS: 60000 }
+    });
+
+    assert.strictEqual(guard.penalize("attacker", 15), true);
+    assert.strictEqual(
+        guard.admit({ ip: "1.1.1.1", clientId: "attacker", ipConnections: 0, clientSockets: 0 }),
+        "banned"
+    );
+
+    // Spray 200 fresh keys to try to evict the active ban
+    for (let i = 0; i < 200; i++) {
+        guard.penalize("decoy-" + i, 1);
+    }
+
+    assert.ok(guard.stats().violations <= 25);
+    assert.strictEqual(
+        guard.admit({ ip: "1.1.1.2", clientId: "attacker", ipConnections: 0, clientSockets: 0 }),
+        "banned"
+    );
+});
+
 test("meter: rate is a rolling 1 s window and goes stale when tapping stops", () => {
     const meter = g.createMeter(g.LIMITS);
     meter.record(5, 0);

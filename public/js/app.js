@@ -2,10 +2,8 @@
 //
 // Everything lives inside one closure: `socket`, the tap buffer and the counters
 // are not reachable from the DevTools console, and pats only count from real
-// (isTrusted) user input. This stops casual console tampering, but it is NOT the
-// security boundary: a determined cheater can skip this page and talk to the
-// socket directly. The real protection is server-side (see server.js/guard.js),
-// which treats every number from the client as untrusted.
+// (isTrusted) user input. The real security boundary is server-side
+// (server.js + lib/guard.js), which treats every client number as untrusted.
 (() => {
 "use strict";
 
@@ -28,8 +26,6 @@ function getClientId() {
     return id;
 }
 
-// Only the identity is sent. The old `seedTotal` field is gone: the server no
-// longer accepts a client-supplied starting total.
 const socket = io({
     path: window.TaoCore ? TaoCore.appUrl("/socket.io/") : "/socket.io/",
     auth: {
@@ -41,19 +37,20 @@ const socket = io({
 // STATE
 // ======================================================
 
-// Batching. Stay below the server's per-player rate (25 taps/s) so an honest
-// client is never throttled: 6 taps per 250 ms = 24/s. Anything above that stays
-// in the buffer and is sent on the next tick instead of being lost.
-const BATCH_INTERVAL_MS = 250;
-const MAX_TAPS_PER_BATCH = 6;
+const BATCH_INTERVAL_MS = (window.TaoCore && window.TaoCore.BATCH_INTERVAL_MS) || 250;
+const MAX_TAPS_PER_BATCH = (window.TaoCore && window.TaoCore.MAX_TAPS_PER_BATCH) || 6;
 const MAX_BUFFERED_TAPS = 300;
 
-let localTapBuffer = 0;
-let userTaps = 0;
+let confirmedTaps = 0;      // Server-authoritative lifetime pats
+let localTapBuffer = 0;     // Unsent local taps waiting to be sent
+let inFlightTaps = 0;       // Sent in a batch awaiting server ack
+let queueSaturated = false; // True when localTapBuffer hit MAX_BUFFERED_TAPS
 let userTPS = 0;
 
+let lastBatchSentAt = -Infinity;
+let flushTimer = null;
+
 let currentRegion = null;
-let lastRegionTaps = 0;
 let lastRegions = [];
 let topCode = null;
 
@@ -62,7 +59,7 @@ let prevGlobalAt = 0;
 let globalTPS = 0;
 
 const NO_FLAG_CODES = new Set(["XX", "ZZ", "UN"]);
-const rowMap = new Map(); // country code -> leaderboard row element
+const rowMap = new Map();
 
 const compactFormat = new Intl.NumberFormat("en", {
     notation: "compact",
@@ -74,11 +71,12 @@ const compactFormat = new Intl.NumberFormat("en", {
 // ======================================================
 
 const characterElement = document.getElementById("character");
+const characterStage = document.getElementById("characterStage");
 const statusElement = document.querySelector(".status");
 const userTapsElement = document.getElementById("userTaps");
 const userTPSElement = document.getElementById("userTPS");
+const pendingQueueElement = document.getElementById("pendingQueue");
 
-const connectionDot = document.getElementById("connectionDot");
 const connectionText = document.getElementById("connectionText");
 
 const boardElement = document.getElementById("board");
@@ -110,8 +108,6 @@ function isCountryCode(code) {
         !NO_FLAG_CODES.has(String(code).toUpperCase());
 }
 
-// Flag emoji do not render on Windows browsers, so use an image from flagcdn.com.
-// If it fails to load, fall back to the emoji from the server (or the code).
 function setFlag(element, code, fallbackEmoji) {
     element.replaceChildren();
 
@@ -131,10 +127,89 @@ function setFlag(element, code, fallbackEmoji) {
     img.srcset = `https://flagcdn.com/w80/${lower}.png 2x`;
 
     img.addEventListener("error", () => {
-        element.textContent = String(code).toUpperCase();
+        element.textContent = fallbackEmoji || String(code).toUpperCase();
     }, { once: true });
 
     element.appendChild(img);
+}
+
+function displayedTotal() {
+    return confirmedTaps + localTapBuffer + inFlightTaps;
+}
+
+function renderTally() {
+    const pending = localTapBuffer + inFlightTaps;
+    const shown = displayedTotal();
+
+    userTapsElement.textContent = shown.toLocaleString();
+    userTapsElement.dataset.confirmed = String(confirmedTaps);
+
+    if (pendingQueueElement) {
+        if (!socket.connected && pending > 0) {
+            pendingQueueElement.hidden = false;
+            pendingQueueElement.dataset.state = queueSaturated ? "full" : "offline";
+            pendingQueueElement.textContent = queueSaturated
+                ? `+${pending.toLocaleString()} queued · offline (limit reached)`
+                : `+${pending.toLocaleString()} queued · offline`;
+        } else if (pending >= MAX_TAPS_PER_BATCH) {
+            pendingQueueElement.hidden = false;
+            pendingQueueElement.dataset.state = "syncing";
+            pendingQueueElement.textContent = `+${pending.toLocaleString()} syncing`;
+        } else {
+            pendingQueueElement.hidden = true;
+            pendingQueueElement.dataset.state = "idle";
+        }
+    }
+}
+
+function scheduleFlush() {
+    if (flushTimer || localTapBuffer <= 0 || !socket.connected) return;
+
+    const elapsed = performance.now() - lastBatchSentAt;
+    const delay = elapsed >= BATCH_INTERVAL_MS ? 0 : Math.ceil(BATCH_INTERVAL_MS - elapsed);
+
+    if (delay === 0) {
+        flushBatch();
+    } else {
+        flushTimer = setTimeout(() => {
+            flushTimer = null;
+            flushBatch();
+        }, delay);
+    }
+}
+
+function flushBatch() {
+    if (localTapBuffer <= 0 || !socket.connected) return;
+
+    const amount = Math.min(localTapBuffer, MAX_TAPS_PER_BATCH);
+    localTapBuffer -= amount;
+    if (localTapBuffer < MAX_BUFFERED_TAPS) {
+        queueSaturated = false;
+    }
+    inFlightTaps += amount;
+    lastBatchSentAt = performance.now();
+    renderTally();
+
+    socket.emit("tapBatch", amount, (res) => {
+        inFlightTaps = Math.max(0, inFlightTaps - amount);
+
+        if (res && typeof res === "object" && typeof res.taps === "number") {
+            confirmedTaps = res.taps;
+            if (window.TaoGame && typeof window.TaoGame.onServerSync === "function") {
+                window.TaoGame.onServerSync(res);
+            }
+        }
+
+        renderTally();
+
+        if (localTapBuffer > 0 && socket.connected) {
+            scheduleFlush();
+        }
+    });
+
+    if (localTapBuffer > 0) {
+        scheduleFlush();
+    }
 }
 
 // ======================================================
@@ -142,60 +217,73 @@ function setFlag(element, code, fallbackEmoji) {
 // ======================================================
 
 function tap() {
-    userTaps++;
-
-    // Bounded, so a long offline stretch cannot queue an unbounded backlog.
     if (localTapBuffer < MAX_BUFFERED_TAPS) {
-        localTapBuffer++;
+        localTapBuffer += 1;
+        queueSaturated = false;
+    } else {
+        queueSaturated = true;
     }
 
-    userTapsElement.textContent = userTaps.toLocaleString();
+    renderTally();
     document.body.classList.add("has-tapped");
 
     if (window.TaoFX) {
-        TaoFX.onTap(userTaps);
+        TaoFX.onTap(displayedTotal());
+    }
+
+    scheduleFlush();
+}
+
+const activePointers = new Set();
+
+function syncPressedState() {
+    if (characterStage) {
+        characterStage.classList.toggle("is-pressed", activePointers.size > 0);
     }
 }
 
-// Only presses ON THE CHARACTER count. pointerdown covers mouse, touch and pen,
-// and fires once per finger, so multi-touch gives multiple pats.
-// `isTrusted` is false for events a script creates with dispatchEvent(), so
-// console-injected synthetic clicks are ignored.
 characterElement.addEventListener("pointerdown", (event) => {
     if (!event.isTrusted) return;
     if (event.pointerType === "mouse" && event.button !== 0) return;
+    activePointers.add(event.pointerId);
+    syncPressedState();
     tap();
 });
 
-// Keyboard: only when the character itself is focused (it has tabindex="0").
+const releasePointer = (event) => {
+    if (activePointers.delete(event.pointerId)) {
+        syncPressedState();
+    }
+};
+characterElement.addEventListener("pointerup", releasePointer);
+characterElement.addEventListener("pointercancel", releasePointer);
+characterElement.addEventListener("pointerleave", (event) => {
+    if (event.pointerType === "mouse") releasePointer(event);
+});
+
 characterElement.addEventListener("keydown", (event) => {
     if (!event.isTrusted || event.repeat) return;
     if (event.key === " " || event.key === "Enter") {
         event.preventDefault();
+        if (characterStage) characterStage.classList.add("is-pressed");
         tap();
     }
 });
 
-// No long-press / right-click menu on the character (mobile long-press, Android image menu).
+characterElement.addEventListener("keyup", (event) => {
+    if (event.key === " " || event.key === "Enter") {
+        if (characterStage && activePointers.size === 0) {
+            characterStage.classList.remove("is-pressed");
+        }
+    }
+});
+
 characterElement.addEventListener("contextmenu", (event) => event.preventDefault());
 
-// ======================================================
-// SEND BATCH
-// ======================================================
-
-// Nothing is sent while offline: the buffer simply keeps filling (bounded) and
-// drains at a safe pace after reconnecting, instead of dumping a burst that the
-// server would have to throttle.
-setInterval(() => {
-    if (localTapBuffer <= 0 || !socket.connected) {
-        return;
-    }
-
-    const amount = Math.min(localTapBuffer, MAX_TAPS_PER_BATCH);
-    localTapBuffer -= amount;
-
-    socket.emit("tapBatch", amount);
-}, BATCH_INTERVAL_MS);
+window.addEventListener("pagehide", () => {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+});
 
 // ======================================================
 // CONNECTION
@@ -208,11 +296,27 @@ socket.on("connect", () => {
     if (window.TaoFX) {
         TaoFX.onConnect();
     }
+
+    renderTally();
+    if (localTapBuffer > 0) {
+        scheduleFlush();
+    }
 });
 
 socket.on("disconnect", () => {
+    // Any in-flight batch whose ack never returned goes back into the bounded
+    // queue until reconnect (reconciled authoritatively on initialState).
+    if (inFlightTaps > 0) {
+        localTapBuffer = Math.min(MAX_BUFFERED_TAPS, localTapBuffer + inFlightTaps);
+        inFlightTaps = 0;
+    }
+
+    clearTimeout(flushTimer);
+    flushTimer = null;
+
     connectionText.textContent = "Offline";
     statusElement.dataset.state = "offline";
+    renderTally();
 
     if (window.TaoFX) {
         TaoFX.onDisconnect();
@@ -222,8 +326,8 @@ socket.on("disconnect", () => {
 socket.on("connect_error", (err) => {
     connectionText.textContent = "Offline";
     statusElement.dataset.state = "offline";
+    renderTally();
 
-    // A temporary block should not be hammered with retries.
     if (err && err.message === "banned") {
         socket.disconnect();
     }
@@ -239,42 +343,47 @@ socket.on("initialState", (data) => {
     myRegionElement.textContent = data.region.name;
     setFlag(myRegionFlagElement, data.region.code, data.region.flag);
 
-    lastRegionTaps = data.region.taps;
-    regionTapsElement.textContent = data.region.taps.toLocaleString();
+    regionTapsElement.textContent = formatCompact(data.region.taps);
     globalTapsElement.textContent = data.global.taps.toLocaleString();
 
-    // Durable identity: persist a server-generated ID if ours was missing/invalid.
     if (data.user) {
         if (data.user.clientId && window.TaoCore && !data.user.clientIdValid) {
             try { localStorage.setItem(CLIENT_ID_KEY, data.user.clientId); } catch (_) { /* ignore */ }
         }
 
-        userTaps = Math.max(userTaps, Number(data.user.taps) || 0);
-        userTapsElement.textContent = userTaps.toLocaleString();
+        confirmedTaps = Number(data.user.taps) || 0;
+        renderTally();
 
         if (window.TaoGame && typeof window.TaoGame.onServerState === "function") {
             window.TaoGame.onServerState(data.user);
         }
     }
-});
 
-// The former `tao:stamps` / `tao:stats` DOM-event bridges were removed: the
-// server ignores client stamp/stat claims, so forwarding them only gave any
-// script on the page a way to spam the socket.
+    if (localTapBuffer > 0 && socket.connected) {
+        scheduleFlush();
+    }
+});
 
 // ======================================================
 // USER STATS
 // ======================================================
 
 socket.on("userStats", (data) => {
-    userTaps = Math.max(userTaps, data.taps);
-    userTPS = data.tapsPerSecond;
+    if (typeof data.taps === "number") {
+        // Authoritative reconciliation: when no local taps are in flight, adopt
+        // exact server count so rejected/throttled batches never cause permanent drift.
+        confirmedTaps = data.taps;
+    }
+    userTPS = Number(data.tapsPerSecond) || 0;
 
-    userTapsElement.textContent = userTaps.toLocaleString();
+    renderTally();
     userTPSElement.textContent = userTPS.toLocaleString();
+
+    if (window.TaoGame && typeof window.TaoGame.onServerSync === "function") {
+        window.TaoGame.onServerSync(data);
+    }
 });
 
-// New stamps are awarded by the server; the UI only displays them.
 socket.on("stampsAccepted", (ids) => {
     if (window.TaoGame && typeof window.TaoGame.onServerStamps === "function") {
         window.TaoGame.onServerStamps(ids);
@@ -288,14 +397,12 @@ socket.on("stampsAccepted", (ids) => {
 socket.on("leaderboard", (data) => {
     lastRegions = data.regions;
 
-    // Worldwide total + estimated worldwide pats/s (from the change between updates)
     const now = performance.now();
-
     globalTapsElement.textContent = data.global.taps.toLocaleString();
 
     if (prevGlobalTaps !== null && now > prevGlobalAt) {
         const rate = (data.global.taps - prevGlobalTaps) / ((now - prevGlobalAt) / 1000);
-        globalTPS = globalTPS * 0.6 + Math.max(rate, 0) * 0.4; // smoothed
+        globalTPS = globalTPS * 0.6 + Math.max(rate, 0) * 0.4;
     }
 
     prevGlobalTaps = data.global.taps;
@@ -308,9 +415,7 @@ socket.on("leaderboard", (data) => {
         globalTPSElement.hidden = true;
     }
 
-    // #1 region (left side of the collapsed bar)
     const top = data.regions[0];
-
     if (top) {
         topTapsElement.textContent = formatCompact(top.taps);
 
@@ -320,12 +425,9 @@ socket.on("leaderboard", (data) => {
         }
     }
 
-    // Own region (right side of the collapsed bar)
     const mine = data.regions.find((item) => item.code === currentRegion);
-
     if (mine) {
-        lastRegionTaps = mine.taps;
-        regionTapsElement.textContent = mine.taps.toLocaleString();
+        regionTapsElement.textContent = formatCompact(mine.taps);
         regionTPSElement.textContent = mine.tapsPerSecond.toLocaleString();
     }
 
@@ -335,7 +437,7 @@ socket.on("leaderboard", (data) => {
 });
 
 // ======================================================
-// LEADERBOARD ROWS (keyed: rows are reused, so flag images never reload)
+// LEADERBOARD ROWS
 // ======================================================
 
 function createRow() {
@@ -358,7 +460,6 @@ function updateRow(row, region, index) {
     row.querySelector(".lb-taps").textContent = region.taps.toLocaleString();
 
     const pps = row.querySelector(".lb-pps");
-
     if (region.tapsPerSecond > 0) {
         pps.textContent = `${region.tapsPerSecond.toLocaleString()} pats/s`;
         pps.hidden = false;
@@ -422,7 +523,7 @@ function setBoardOpen(open) {
 
 boardToggle.addEventListener("click", (event) => {
     setBoardOpen(!isBoardOpen());
-    event.currentTarget.blur(); // so Space/Enter keep counting as taps
+    event.currentTarget.blur();
 });
 
 window.addEventListener("keydown", (event) => {
@@ -431,8 +532,6 @@ window.addEventListener("keydown", (event) => {
     }
 });
 
-// Exposed so the consolidated menu (menu.js) can open/close the leaderboard.
-// This only toggles a panel; it cannot change any count.
 window.TaoBoard = Object.freeze({
     open: () => setBoardOpen(true),
     close: () => setBoardOpen(false),

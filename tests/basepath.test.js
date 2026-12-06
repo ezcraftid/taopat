@@ -146,3 +146,12 @@ test("requestBasePath prefers the configured base and requires trust for headers
     assert.strictEqual(b.requestBasePath("", { "x-forwarded-prefix": "/TaoPat" }, "auto", ["/TaoPat"]), "/TaoPat");
     assert.strictEqual(b.requestBasePath("", { "x-forwarded-prefix": "/TaoPat" }, "auto", []), "");
 });
+
+test("redirectBareBase redirects only the bare prefix without trailing slash", () => {
+    assert.strictEqual(b.redirectBareBase("/TaoPat", "/TaoPat"), "/TaoPat/");
+    assert.strictEqual(b.redirectBareBase("/TaoPat", "/TaoPat?debug=1"), "/TaoPat/?debug=1");
+    assert.strictEqual(b.redirectBareBase("/TaoPat", "/TaoPat/"), null);
+    assert.strictEqual(b.redirectBareBase("/TaoPat", "/TaoPat/healthz"), null);
+    assert.strictEqual(b.redirectBareBase("/TaoPat", "/TaoPatx"), null);
+    assert.strictEqual(b.redirectBareBase("", "/TaoPat"), null);
+});
